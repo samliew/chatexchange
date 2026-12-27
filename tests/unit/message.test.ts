@@ -1,139 +1,142 @@
-import Browser from "../../src/Browser";
-import Client, { Host } from "../../src/Client";
+import type { ITranscriptData } from "../../src/Browser";
+import Client from "../../src/Client";
 import ChatExchangeError from "../../src/Exceptions/ChatExchangeError";
+import InvalidArgumentError from "../../src/Exceptions/InvalidArgumentError";
 import Message from "../../src/Message";
 import Room from "../../src/Room";
 import User from "../../src/User";
 
 describe("Message", () => {
-    it("Should create a new message", async () => {
-        expect.assertions(3);
+    const createClient = () => new Client("stackoverflow.com");
 
-        const client = new Client("stackoverflow.com");
+    test("uses pre-populated attributes without scraping transcript", async () => {
+        const client = createClient();
+        const getTranscriptSpy = jest.spyOn(client, "getTranscript");
 
-        const room = new Room(client, 5);
         const message = new Message(client, 29, {
             roomId: 5,
+            content: "Hello <b>world</b>",
         });
 
-        expect(message.id).toEqual(29);
-        expect(await message.roomId).toEqual(5);
-        expect(await message.room).toEqual(room);
+        expect(message.id).toBe(29);
+        expect(await message.roomId).toBe(5);
+        expect(await message.room).toBeInstanceOf(Room);
+        expect((await message.room).id).toBe(5);
+        expect(await message.content).toBe("Hello <b>world</b>");
+        expect(await message.plainContent).toBe("Hello world");
+        expect(getTranscriptSpy).not.toHaveBeenCalled();
     });
 
-    it("Should attempt to get the room ID", async () => {
-        expect.assertions(3);
+    test("lazily scrapes transcript and deduplicates concurrent property accesses", async () => {
+        const client = createClient();
+        const transcript: ITranscriptData = {
+            id: 29,
+            user: new User(client, 5, { name: "Tester" }),
+            content: "Hello <code>code</code>",
+            roomId: 10,
+            roomName: "Test Room",
+            edited: false,
+            parentMessageId: 42,
+        };
 
-        const getTranscriptMock = jest.fn(() => {
-            return Promise.resolve({
-                content: "Content",
-                edited: false,
-                id: 456,
-                user: new User(client, 5),
-                parentMessageId: 789,
-                roomId: 10,
-                roomName: "Test",
-            });
-        });
-
-        class MockBrowser extends Browser {
-            getTranscript = getTranscriptMock;
-        }
-
-        const client = new Client("stackoverflow.com");
-        new MockBrowser(client);
+        const getTranscriptSpy = jest
+            .spyOn(client, "getTranscript")
+            .mockImplementation(
+                () =>
+                    new Promise((resolve) =>
+                        setTimeout(() => resolve(transcript), 10)
+                    )
+            );
 
         const msg = new Message(client, 29);
 
-        expect(await msg.roomId).toEqual(10)
-        expect(getTranscriptMock).toHaveBeenCalledTimes(1)
-        expect(getTranscriptMock).toHaveBeenCalledWith(msg)
-    })
+        const [content, plain, parentId, roomId, user] = await Promise.all([
+            msg.content,
+            msg.plainContent,
+            msg.parentMessageId,
+            msg.roomId,
+            msg.user,
+        ]);
 
-    it("Should attempt to send a message", async () => {
-        class MockBrowser extends Browser {
-            sendMessage = jest.fn();
-        }
-
-        const client = new Client("stackoverflow.com");
-        const browser = new MockBrowser(client);
-
-        const msg = new Message(client, 29, {
-            roomId: 5,
-        });
-
-        await msg.reply("Testing");
-
-        expect(browser.sendMessage).toHaveBeenCalledWith(
-            5,
-            ":29 Testing"
-        );
+        expect(content).toBe("Hello <code>code</code>");
+        expect(plain).toBe("Hello code");
+        expect(parentId).toBe(42);
+        expect(roomId).toBe(10);
+        expect(user.id).toBe(5);
+        expect(getTranscriptSpy).toHaveBeenCalledTimes(1);
+        expect(getTranscriptSpy).toHaveBeenCalledWith(msg);
     });
 
-    it("Should return parent message if parentId is set", async () => {
-        const parentId = 42;
-
-        class MockMessage extends Message {
-            get parentMessageId() {
-                return Promise.resolve(parentId);
-            }
-        }
-
-        const msg = new MockMessage(new Client("stackoverflow.com"), 29);
+    test("parent() returns parent Message when parentMessageId is present", async () => {
+        const client = createClient();
+        const msg = new Message(client, 29, { parentMessageId: 42 });
 
         const parent = await msg.parent();
         expect(parent).toBeInstanceOf(Message);
-        expect(parent!.id).toEqual(parentId);
+        expect(parent?.id).toBe(42);
     });
 
-    it("Should return undfined if 'parentId' is not set", async () => {
-        class MockMessage extends Message {
-            get parentMessageId() {
-                return Promise.resolve(0);
-            }
-        }
+    test("parent() and parentMessageId resolve to undefined (not throw) for non-reply messages", async () => {
+        const client = createClient();
+        const getTranscriptSpy = jest
+            .spyOn(client, "getTranscript")
+            .mockResolvedValue({
+                id: 29,
+                user: new User(client, 5),
+                content: "Standalone message",
+                roomId: 10,
+                roomName: "Test Room",
+                edited: false,
+                parentMessageId: undefined,
+            });
 
-        const msg = new MockMessage(new Client("stackoverflow.com"), 29);
-        const parent = await msg.parent();
-        expect(parent).toBeUndefined();
+        const msg = new Message(client, 29);
+
+        expect(await msg.parentMessageId).toBeUndefined();
+        expect(await msg.parent()).toBeUndefined();
+        // Second check must not trigger another scrape
+        expect(getTranscriptSpy).toHaveBeenCalledTimes(1);
     });
 
-    it("Should throw an error if you attempt to call reply with invalid message id", async () => {
-        expect.assertions(1);
-        const msg = new Message(new Client("stackoverflow.com"), undefined);
+    test("throws ChatExchangeError when scraping a message with undefined ID", async () => {
+        const client = createClient();
+        const msg = new Message(client, undefined);
 
-        await expect(msg.reply("A message here")).rejects.toThrowError(ChatExchangeError);
-    })
+        await expect(msg.content).rejects.toThrow(ChatExchangeError);
+    });
 
-    it('accessing a property on a message should scrape the transcript', async () => {
-        const host: Host = "stackoverflow.com";
+    describe("reply", () => {
+        test("prepends :id prefix and sends to the message's room", async () => {
+            const client = createClient();
+            const sendSpy = jest
+                .spyOn(client, "send")
+                .mockResolvedValue(new Message(client, 99, { roomId: 5 }));
 
-        const content = "<div class='test'></div>";
+            const msg = new Message(client, 29, { roomId: 5 });
+            const replyMsg = await msg.reply("Testing");
 
-        const testClient = new Client(host);
+            expect(sendSpy).toHaveBeenCalledWith(":29 Testing", expect.any(Room));
+            expect(replyMsg.id).toBe(99);
+        });
 
-        class MockBrowser extends Browser {
-            async getTranscript() {
-                return {
-                    id: 123,
-                    user: new User(testClient, 5),
-                    content,
-                    roomId: 10,
-                    roomName: "room",
-                    edited: false,
-                    parentMessageId: 42,
-                };
-            }
-        }
+        test("throws ChatExchangeError when message has no ID", async () => {
+            const client = createClient();
+            const msg = new Message(client, undefined);
 
-        new MockBrowser(testClient);
+            await expect(msg.reply("Hi")).rejects.toThrow(ChatExchangeError);
+        });
 
-        const msg = new Message(testClient, 5);
-        expect(msg.id).toEqual(5);
+        test("throws InvalidArgumentError for empty, whitespace-only, or non-string replies", async () => {
+            const client = createClient();
+            const msg = new Message(client, 29, { roomId: 5 });
 
-        expect(await msg.content).toEqual(content);
-        expect(await msg.parentMessageId).toEqual(42);
-        expect(await msg.roomId).toEqual(10);
-        expect(await msg.user).toHaveProperty('id', 5)
+            await expect(msg.reply("")).rejects.toThrow(InvalidArgumentError);
+            await expect(msg.reply("   \t  ")).rejects.toThrow(
+                InvalidArgumentError
+            );
+            await expect(
+                msg.reply(undefined as unknown as string)
+            ).rejects.toThrow(InvalidArgumentError);
+        });
     });
 });

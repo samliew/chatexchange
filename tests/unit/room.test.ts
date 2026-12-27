@@ -1,411 +1,337 @@
-import WebSocket from "ws";
-import Browser, { type IRoomSave } from "../../src/Browser";
-import Client, { type Host } from "../../src/Client";
+import type WebSocket from "ws";
+import { DeleteMessageStatus, type IRoomSave } from "../../src/Browser";
+import Client from "../../src/Client";
+import ChatExchangeError from "../../src/Exceptions/ChatExchangeError";
 import InvalidArgumentError from "../../src/Exceptions/InvalidArgumentError";
 import Message from "../../src/Message";
 import Room from "../../src/Room";
 import User from "../../src/User";
-import WebsocketEvent, { ChatEventType } from "../../src/WebsocketEvent";
-import chatEvent6 from "../events/6.json";
+import { ChatEventType } from "../../src/WebsocketEvent";
 import updateRoomBody from "../fixtures/update_room_body.json";
-import { makeMockClassExport } from "./utils";
-
-const mockBrowser = makeMockClassExport<Browser>("../../src/Browser");
-const mockClient = makeMockClassExport<Client>("../../src/Client");
-const mockWS = makeMockClassExport<WebSocket>("ws");
+import { createMockFetch } from "../helpers/mockFetch";
+import { FakeWebSocket } from "../helpers/mockWebSocket";
 
 describe("Room", () => {
-    beforeEach(() => jest.resetModules());
-    beforeEach(() => jest.useRealTimers());
+    const createClient = () =>
+        new Client("stackoverflow.com", { fetch: createMockFetch().fetch });
 
-    describe("instantiation", () => {
-        it("Should instantiate with id", () => {
-            expect.assertions(1);
-
-            const roomId = 5;
-            const client = new Client("stackoverflow.com");
-            const room = new Room(client, roomId);
-            expect(room.id).toEqual(roomId);
-        });
+    afterEach(() => {
+        jest.useRealTimers();
     });
 
-    describe("getters", () => {
-        it("should correctly get transcript URL", () => {
-            const client = new Client("stackexchange.com");
-            const { transcriptURL } = client.getRoom(42);
-            expect(transcriptURL).toEqual(
+    describe("instantiation and getters", () => {
+        test("instantiates with id and computes transcriptURL", () => {
+            const client = new Client("stackexchange.com", {
+                fetch: createMockFetch().fetch,
+            });
+            const room = new Room(client, 42);
+
+            expect(room.id).toBe(42);
+            expect(room.transcriptURL).toBe(
                 "https://chat.stackexchange.com/transcript/42"
             );
+            expect(room.isWatching).toBe(false);
         });
     });
 
-    describe("room interaction", () => {
-        describe(Room.prototype.update.name, () => {
-            it(Room.prototype.update.name, async () => {
-                expect.assertions(1);
-
-                mockClient({
-                    updateRoom: (room) => Promise.resolve(room as Room),
-                });
-                const { default: MockedClient } = await import(
-                    "../../src/Client"
-                );
-
-                const room = new Room(
-                    new MockedClient("stackexchange.com"),
-                    42
-                );
-
-                await expect(
-                    room.update(updateRoomBody as IRoomSave)
-                ).resolves.toBe(true);
+    describe("sendMessage validation", () => {
+        test("sends valid single-line message and returns Message", async () => {
+            const client = createClient();
+            const expected = new Message(client, 42, {
+                content: "Hello!",
+                roomId: 5,
             });
+            const sendSpy = jest
+                .spyOn(client, "send")
+                .mockResolvedValue(expected);
+
+            const room = new Room(client, 5);
+            const result = await room.sendMessage("Hello!");
+
+            expect(sendSpy).toHaveBeenCalledWith("Hello!", room);
+            expect(result).toBe(expected);
+            expect(await result.content).toBe("Hello!");
         });
 
-        describe(Room.prototype.join.name, () => {
-            it("Should correctly join rooms", async () => {
-                expect.assertions(1);
+        test("rejects single-line message exceeding 500 characters", async () => {
+            const room = new Room(createClient(), 5);
+            const longSingleLine = "a".repeat(501);
 
-                mockClient({ joinRoom: () => Promise.resolve(true) });
-                const { default: Client } = await import("../../src/Client");
-
-                const client = new Client("stackoverflow.com");
-                const room = new Room(client, 5);
-
-                await expect(room.join()).resolves.toBe(true);
-            });
+            await expect(room.sendMessage(longSingleLine)).rejects.toThrow(
+                InvalidArgumentError
+            );
         });
 
-        describe(Room.prototype.leave.name, () => {
-            it("Should correctly leave rooms", async () => {
-                expect.assertions(1);
+        test("allows multi-line message exceeding 500 characters", async () => {
+            const client = createClient();
+            const expected = new Message(client, 43, { roomId: 5 });
+            const sendSpy = jest
+                .spyOn(client, "send")
+                .mockResolvedValue(expected);
 
-                mockClient({ leaveRoom: () => Promise.resolve(true) });
-                const { default: Client } = await import("../../src/Client");
+            const room = new Room(client, 5);
+            const longMultiLine = `${"a".repeat(300)}\n${"b".repeat(300)}`;
 
-                const client = new Client("stackoverflow.com");
-                const room = new Room(client, 5);
+            const result = await room.sendMessage(longMultiLine);
 
-                await expect(room.leave()).resolves.toBe(true);
-            });
+            expect(sendSpy).toHaveBeenCalledWith(longMultiLine, room);
+            expect(result).toBe(expected);
         });
 
-        describe(Room.prototype.sendMessage.name, () => {
-            const client = new Client("stackoverflow.com");
+        test("rejects empty, whitespace-only, and non-string messages", async () => {
+            const room = new Room(createClient(), 5);
 
-            it("Should attempt to send a message", async () => {
-                expect.assertions(2);
-
-                const host: Host = "stackoverflow.com";
-
-                mockClient({
-                    send: (content) =>
-                        Promise.resolve([
-                            true,
-                            new Message(client, 42, { content }),
-                        ]),
-                });
-
-                const { default: MockedClient } = await import(
-                    "../../src/Client"
-                );
-
-                const room = new Room(new MockedClient(host), 5);
-
-                const message = await room.sendMessage(
-                    "This is a test message"
-                );
-
-                expect(message.id).toEqual(42);
-                expect(message.content).resolves.toEqual(
-                    "This is a test message"
-                );
-            });
-
-            it("Should throw an error for text > 500 chars", async () => {
-                expect.assertions(1);
-
-                const room = new Room(client, 5);
-
-                expect(
-                    room.sendMessage(`
-                    Lorem ipsum dolor sit amet, consectetur adipiscing elit. Aenean aliquet auctor sem, luctus sodales orci egestas id.
-                    Nullam sit amet mi turpis. Etiam nec nibh id dolor semper imperdiet ut vitae odio. Vestibulum sagittis est sed augue euismod finibus.
-                    Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Integer in dui non lectus pellentesque porta
-                    sit amet vitae est. In blandit felis non sapien consectetur egestas. Proin ac dignissim lectus. In hac massa nunc.`)
-                ).rejects.toThrowError(InvalidArgumentError);
-            });
-
-            it("Should throw an error for text is empty", async () => {
-                expect.assertions(2);
-
-                const room = new Room(client, 5);
-
-                expect(room.sendMessage("")).rejects.toThrowError(
-                    InvalidArgumentError
-                );
-
-                //@ts-ignore
-                expect(room.sendMessage()).rejects.toThrowError(
-                    InvalidArgumentError
-                );
-            });
+            await expect(room.sendMessage("")).rejects.toThrow(
+                InvalidArgumentError
+            );
+            await expect(room.sendMessage("   \n\t  ")).rejects.toThrow(
+                InvalidArgumentError
+            );
+            await expect(
+                room.sendMessage(undefined as unknown as string)
+            ).rejects.toThrow(InvalidArgumentError);
         });
     });
 
-    describe("room watching", () => {
-        it("Should attempt to watch the room, and attach websockets", async () => {
-            expect.assertions(1);
+    describe("room actions", () => {
+        test("update delegates to client.updateRoom and propagates errors", async () => {
+            const client = createClient();
+            const room = new Room(client, 42);
+            const updateSpy = jest
+                .spyOn(client, "updateRoom")
+                .mockResolvedValueOnce(room)
+                .mockRejectedValueOnce(new ChatExchangeError("update failed"));
 
-            mockWS({ on: jest.fn() }, "WebSocket");
+            await expect(
+                room.update(updateRoomBody as Omit<IRoomSave, "host">)
+            ).resolves.toBe(true);
+            expect(updateSpy).toHaveBeenCalledWith(room, updateRoomBody);
 
-            const { WebSocket } = await import("ws");
+            await expect(
+                room.update(updateRoomBody as Omit<IRoomSave, "host">)
+            ).rejects.toThrow(ChatExchangeError);
+        });
 
-            //@ts-ignore
-            const socket = new WebSocket(null);
+        test("join resets leaving flag and delegates to client.joinRoom", async () => {
+            const client = createClient();
+            const joinSpy = jest
+                .spyOn(client, "joinRoom")
+                .mockResolvedValue(true);
 
-            const mockWebsocketWatch = jest.fn(() => Promise.resolve(socket));
+            const room = new Room(client, 5);
+            room.leaving = true;
 
-            mockClient({ watch: mockWebsocketWatch });
+            await expect(room.join()).resolves.toBe(true);
+            expect(room.leaving).toBe(false);
+            expect(joinSpy).toHaveBeenCalledWith(room);
+        });
 
-            const { default: Client } = await import("../../src/Client");
+        test("leave marks leaving, disconnects socket, and delegates to client.leaveRoom", async () => {
+            const client = createClient();
+            const leaveSpy = jest
+                .spyOn(client, "leaveRoom")
+                .mockResolvedValue(true);
 
-            const client = new Client("stackoverflow.com");
+            const room = new Room(client, 5);
+            const teardown = jest.fn();
+            const fakeWs = new FakeWebSocket();
+            fakeWs.simulateOpen();
+            room.attachSocket(fakeWs as unknown as WebSocket, teardown);
+
+            await expect(room.leave()).resolves.toBe(true);
+            expect(room.leaving).toBe(true);
+            expect(teardown).toHaveBeenCalledTimes(1);
+            expect(room.isWatching).toBe(false);
+            expect(leaveSpy).toHaveBeenCalledWith(room);
+        });
+
+        test("delete and listUsers delegate to client", async () => {
+            const client = createClient();
+            const deleteSpy = jest
+                .spyOn(client, "delete")
+                .mockResolvedValue(DeleteMessageStatus.SUCCESS);
+            const listSpy = jest
+                .spyOn(client, "listUsers")
+                .mockResolvedValue([new User(client, 42)]);
+
             const room = new Room(client, 5);
 
-            await room.watch();
+            await expect(room.delete(100)).resolves.toBe(
+                DeleteMessageStatus.SUCCESS
+            );
+            expect(deleteSpy).toHaveBeenCalledWith(100);
 
-            expect(mockWebsocketWatch).toHaveBeenCalledWith(room);
-        });
-
-        it("Should correctly process message events", async () => {
-            expect.assertions(2);
-
-            //@ts-ignore
-            const socket = new WebSocket(null);
-
-            mockBrowser({ watchRoom: () => Promise.resolve(socket) });
-            const { default: Browser } = await import("../../src/Browser");
-
-            const client = new Client("stackoverflow.com");
-            client.browser = new Browser(client);
-            const room = new Room(client, 5);
-
-            const wrappedEvent = { r5: { e: [chatEvent6] } };
-
-            await room.watch();
-
-            const promise = new Promise((r) => room.once("message", r));
-
-            socket.emit("message", JSON.stringify(wrappedEvent));
-
-            await expect(promise).resolves.toBeInstanceOf(Message);
-            await expect(promise).resolves.toHaveProperty("id", 44396284);
+            const users = await room.listUsers();
+            expect(users).toHaveLength(1);
+            expect(users[0].id).toBe(42);
+            expect(listSpy).toHaveBeenCalledWith(room);
         });
     });
 
-    describe("room information", () => {
-        describe(Room.prototype.listUsers.name, () => {
-            it("should correctly list users", async () => {
-                expect.assertions(2);
+    describe("watch idempotency", () => {
+        test("returns immediately without reconnecting if already watching", async () => {
+            const client = createClient();
+            const fakeWs = new FakeWebSocket();
+            fakeWs.simulateOpen();
 
-                const host: Host = "stackexchange.com";
-
-                mockClient({
-                    listUsers: () =>
-                        Promise.resolve([new User(new Client(host), 42)]),
+            const room = new Room(client, 5);
+            const watchSpy = jest
+                .spyOn(client, "watch")
+                .mockImplementation(async () => {
+                    room.attachSocket(
+                        fakeWs as unknown as WebSocket,
+                        () => fakeWs.close()
+                    );
+                    return fakeWs as unknown as WebSocket;
                 });
 
-                const { default: MockedClient } = await import(
-                    "../../src/Client"
-                );
+            await room.watch();
+            await room.watch();
 
-                const room = new Room(new MockedClient(host), 42);
+            expect(watchSpy).toHaveBeenCalledTimes(1);
+            expect(room.isWatching).toBe(true);
 
-                const users = await room.listUsers();
-                expect(users.length).toEqual(1);
-                expect(users[0].id).toEqual(42);
-            });
+            room.disconnectSocket();
+        });
+
+        test("deduplicates concurrent in-flight watch() calls", async () => {
+            const client = createClient();
+            const fakeWs = new FakeWebSocket();
+            const room = new Room(client, 5);
+
+            const watchSpy = jest
+                .spyOn(client, "watch")
+                .mockImplementation(async () => {
+                    await new Promise((r) => setTimeout(r, 10));
+                    fakeWs.simulateOpen();
+                    room.attachSocket(
+                        fakeWs as unknown as WebSocket,
+                        () => fakeWs.close()
+                    );
+                    return fakeWs as unknown as WebSocket;
+                });
+
+            const [r1, r2] = await Promise.all([room.watch(), room.watch()]);
+
+            expect(r1).toBe(room);
+            expect(r2).toBe(room);
+            expect(watchSpy).toHaveBeenCalledTimes(1);
+
+            room.disconnectSocket();
         });
     });
 
     describe("blocking users", () => {
-        it("should correctly block users", () => {
-            expect.assertions(2);
-            const client = new Client("stackoverflow.com");
-            const roomId = 42;
-            const room = new Room(client, roomId);
-
+        test("blocks and unblocks by User instance or numeric ID", () => {
+            const client = createClient();
+            const room = new Room(client, 42);
             const user1 = new User(client, -1);
-            room.block(user1);
+            const user2 = new User(client, 100);
 
-            const user2 = new User(client, -2);
+            room.block(user1);
             room.block(user2.id);
 
             expect(room.isBlocked(user1)).toBe(true);
             expect(room.isBlocked(user2)).toBe(true);
-        });
 
-        it("should unblock users after a timeout if one passed", async () => {
-            expect.assertions(2);
-
-            const client = new Client("stackoverflow.com");
-            const roomId = 42;
-            const room = new Room(client, roomId);
-
-            const user = new User(client, -1);
-
-            jest.useFakeTimers();
-
-            room.block(user, 5);
-
-            expect(room.isBlocked(user)).toBe(true);
-
-            jest.runAllTimers();
-
-            // https://github.com/facebook/jest/issues/2157
-            await Promise.resolve();
-
-            expect(room.isBlocked(user)).toBe(false);
-        });
-
-        it("should correctly unblock users", () => {
-            expect.assertions(4);
-
-            const client = new Client("stackoverflow.com");
-            const roomId = 42;
-            const room = new Room(client, roomId);
-
-            const user1 = new User(client, -1);
-            room.block(user1);
-
-            const user2 = new User(client, -2);
-            room.block(user2);
-
-            // making sure the users are actually blocked
-            expect(room.isBlocked(user1)).toBe(true);
-            expect(room.isBlocked(user2)).toBe(true);
-
-            room.unblock(user1);
-            room.unblock(user2);
+            room.unblock(user1, user2.id);
 
             expect(room.isBlocked(user1)).toBe(false);
             expect(room.isBlocked(user2)).toBe(false);
         });
 
-        it("should stop passing messages from blocked users", async () => {
-            const events = { r42: { e: [{ user_id: 24 }, { user_id: 42 }] } };
+        test("unblocks automatically after timeout and cancels stale timer on re-block", () => {
+            jest.useFakeTimers();
 
-            // @ts-ignore
-            const socket = new WebSocket(null);
-
-            mockBrowser({ watchRoom: () => Promise.resolve(socket) });
-            const { default: Browser } = await import("../../src/Browser");
-
-            const client = new Client("stackexchange.com");
-            client.browser = new Browser(client);
-            const blockedUserId = 24;
-
+            const client = createClient();
             const room = new Room(client, 42);
-            room.block(blockedUserId);
-            await room.watch();
 
-            const promise = new Promise<WebsocketEvent>((r) =>
-                room.once("message", r)
-            );
+            room.block(10, 5);
+            expect(room.isBlocked(10)).toBe(true);
 
-            socket.emit("message", JSON.stringify(events));
+            // Advance 3s, then extend block to 20s
+            jest.advanceTimersByTime(3_000);
+            room.block(10, 20);
 
-            await expect(promise).resolves.not.toHaveProperty(
-                "userId",
-                blockedUserId
-            );
+            // Original 5s timer would have fired at t=5s; user must still be blocked
+            jest.advanceTimersByTime(5_000);
+            expect(room.isBlocked(10)).toBe(true);
+
+            // Advance remaining 15s -> now unblocked
+            jest.advanceTimersByTime(15_000);
+            expect(room.isBlocked(10)).toBe(false);
+        });
+
+        test("handles durations exceeding 32-bit setTimeout limit without immediate overflow", () => {
+            jest.useFakeTimers();
+
+            const room = new Room(createClient(), 42);
+            const thirtyDaysSec = 30 * 24 * 60 * 60;
+
+            room.block(77, thirtyDaysSec);
+            expect(room.isBlocked(77)).toBe(true);
+
+            // Advance 1 day -> still blocked (not immediately unblocked by 32-bit overflow)
+            jest.advanceTimersByTime(24 * 60 * 60 * 1_000);
+            expect(room.isBlocked(77)).toBe(true);
+
+            // Advance remaining 29 days -> unblocked
+            jest.advanceTimersByTime(29 * 24 * 60 * 60 * 1_000);
+            expect(room.isBlocked(77)).toBe(false);
+        });
+
+        test("handles zero duration and rejects negative/NaN durations", () => {
+            const room = new Room(createClient(), 42);
+
+            room.block(5);
+            expect(room.isBlocked(5)).toBe(true);
+            room.block(5, 0);
+            expect(room.isBlocked(5)).toBe(false);
+
+            expect(() => room.block(5, -1)).toThrow(InvalidArgumentError);
+            expect(() => room.block(5, Number.NaN)).toThrow(InvalidArgumentError);
         });
     });
 
     describe("ignoring events", () => {
-        it("should correctly ignore event types", () => {
-            expect.assertions(1);
+        test("ignores and unignores specific event types", () => {
+            const room = new Room(createClient(), 42);
 
-            const client = new Client("stackoverflow.com");
-            const roomId = 42;
+            room.ignore(ChatEventType.FILE_ADDED, ChatEventType.USER_JOINED);
+            expect(room.isIgnored(ChatEventType.FILE_ADDED)).toBe(true);
+            expect(room.isIgnored(ChatEventType.USER_JOINED)).toBe(true);
 
-            const ignored = ChatEventType.FILE_ADDED;
-
-            const room = new Room(client, roomId);
-            room.ignore(ignored);
-
-            expect(room.isIgnored(ignored)).toBe(true);
+            room.unignore(ChatEventType.FILE_ADDED);
+            expect(room.isIgnored(ChatEventType.FILE_ADDED)).toBe(false);
+            expect(room.isIgnored(ChatEventType.USER_JOINED)).toBe(true);
         });
 
-        it("should correctly unignore event types", () => {
-            expect.assertions(2);
-
-            const client = new Client("stackoverflow.com");
-            const roomId = 42;
-
-            const ignored = ChatEventType.FILE_ADDED;
-
-            const room = new Room(client, roomId);
-            room.ignore(ignored);
-
-            expect(room.isIgnored(ignored)).toBe(true);
-
-            room.unignore(ignored);
-
-            expect(room.isIgnored(ignored)).toBe(false);
-        });
-
-        it("should not emit message events for ignored types", async () => {
-            const ignored = ChatEventType.USER_LEFT;
-            const notIgnored = ChatEventType.MESSAGE_POSTED;
-
-            const events = {
-                r42: {
-                    e: [
-                        { event_type: ignored, user_id: 42 },
-                        { event_type: notIgnored, user_id: 24 },
-                    ],
-                },
-            };
-
-            // @ts-ignore
-            const socket = new WebSocket(null);
-
-            mockBrowser({ watchRoom: () => Promise.resolve(socket) })
-            const { default: Browser } = await import("../../src/Browser");
-
-            const client = new Client("stackexchange.com");
-            client.browser = new Browser(client);
-
-            const room = new Room(client, 42);
-            room.ignore(ignored);
-
-            await room.watch();
-
-            const promise = new Promise<WebsocketEvent>((r) =>
-                room.on("message", r)
-            );
-
-            socket.emit("message", JSON.stringify(events));
-
-            await expect(promise).resolves.toHaveProperty(
-                "eventType",
-                notIgnored
-            );
-        });
-
-        it("should ignore all other events if added via Room#only()", () => {
-            const roomId = 5;
-            const client = new Client("stackoverflow.com");
-            const room = new Room(client, roomId);
+        test("only() allows specified events, excludes reverse-mapping strings, and resets prior ignores", () => {
+            const room = new Room(createClient(), 5);
 
             room.only(ChatEventType.FILE_ADDED);
 
-            Object.values(ChatEventType).forEach((v) => {
-                const ignored = room.isIgnored(v as ChatEventType);
-                expect(v === ChatEventType.FILE_ADDED || ignored).toBe(true);
-            });
+            const numericTypes = Object.values(ChatEventType).filter(
+                (v): v is ChatEventType => typeof v === "number"
+            );
+
+            for (const t of numericTypes) {
+                if (t === ChatEventType.FILE_ADDED) {
+                    expect(room.isIgnored(t)).toBe(false);
+                } else {
+                    expect(room.isIgnored(t)).toBe(true);
+                }
+            }
+
+            // Reverse-mapping string keys must NOT be treated as ignored types
+            expect(
+                room.isIgnored("MESSAGE_POSTED" as unknown as ChatEventType)
+            ).toBe(false);
+
+            // Calling only() a second time replaces prior rules cleanly
+            room.only(ChatEventType.MESSAGE_POSTED);
+            expect(room.isIgnored(ChatEventType.MESSAGE_POSTED)).toBe(false);
+            expect(room.isIgnored(ChatEventType.FILE_ADDED)).toBe(true);
         });
     });
 });

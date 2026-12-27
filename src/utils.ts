@@ -1,3 +1,4 @@
+import * as cheerio from "cheerio";
 import ChatExchangeError from "./Exceptions/ChatExchangeError";
 
 /**
@@ -7,26 +8,44 @@ import ChatExchangeError from "./Exceptions/ChatExchangeError";
 /**
  * Helper function to resolve promise after ms.
  *
- * @function
- * @param {number} ms Number of milliseconds to delay
- * @returns {Promise<void>} A promise that resovles after ms milliseconds
+ * @param ms Number of milliseconds to delay
+ * @returns A promise that resolves after ms milliseconds
  */
 export const delay = (ms: number): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, ms));
 
+export interface LazyOptions {
+    /**
+     * When true, returns `undefined` instead of throwing if the field remains
+     * `undefined` after running the updater.
+     */
+    allowUndefined?: boolean;
+}
+
 /**
- * Helper function to provide promises from getters/setters.
+ * Helper function to provide promises from getters.
  * Used to lazily initialize values when the getter returns undefined.
  *
- * @function
- * @param {() => any} getter A function to return the value
- * @param {() => Promise<void>} updater A function that sets a value, that can be later retrieved from the getter
- * @returns {Promise<T>} A promise that returns the value that was set from the updater parameter
+ * @param getter A function to return the cached value
+ * @param updater A function that populates the value, to be retrieved from the getter
+ * @param options Optional configuration (e.g. allowUndefined)
+ * @returns A promise that returns the value retrieved from the getter
  */
 export async function lazy<T>(
     getter: () => T | undefined,
-    updater: () => Promise<void>
-): Promise<T> {
+    updater: () => Promise<void>,
+    options: { allowUndefined: true }
+): Promise<T | undefined>;
+export async function lazy<T>(
+    getter: () => T | undefined,
+    updater: () => Promise<void>,
+    options?: { allowUndefined?: false }
+): Promise<T>;
+export async function lazy<T>(
+    getter: () => T | undefined,
+    updater: () => Promise<void>,
+    options: LazyOptions = {}
+): Promise<T | undefined> {
     let result = getter();
     if (typeof result !== "undefined") {
         return result;
@@ -36,7 +55,7 @@ export async function lazy<T>(
 
     result = getter();
 
-    if (typeof result === "undefined") {
+    if (typeof result === "undefined" && !options.allowUndefined) {
         throw new ChatExchangeError("Unable to find field.");
     }
 
@@ -44,67 +63,101 @@ export async function lazy<T>(
 }
 
 /**
- * Helper function to convert an array, to key/value pairs.
- * ie. <code>['foo', 'bar', 'meow', 'rawr']</code> => <code>{foo: 'bar', meow: 'rawr'}</code>
+ * Helper function to convert a flat alternating array into key/value pairs.
+ * e.g. `['foo', 'bar', 'meow', 'rawr']` => `{ foo: 'bar', meow: 'rawr' }`
  *
- * @function
- * @param {Array<{ toString(): string }>} array The array to convert
- * @returns {object} The object that was converted
+ * Uses a null-prototype object to avoid prototype pollution or key collisions.
+ *
+ * @param array The array to convert
+ * @returns A key/value map created from adjacent pairs
  */
-export const arrayToKvp = <T extends { toString(): string }>(array: T[]) => {
-    const kvp: Record<string, T> = {};
+export const arrayToKvp = <T extends { toString(): string }>(
+    array: T[]
+): Record<string, T> => {
+    const kvp: Record<string, T> = Object.create(null);
 
-    array.forEach((val, idx) => {
-        if (idx % 2 === 1) {
-            const key = array[idx - 1];
-            kvp[key.toString()] = val;
-        }
-    });
+    for (let idx = 1; idx < array.length; idx += 2) {
+        const key = array[idx - 1];
+        kvp[key.toString()] = array[idx];
+    }
 
     return kvp;
 };
 
-// tslint:disable:object-literal-sort-keys
-const suffixes: { [x: string]: number } = {
-    s: 1,
-    m: 60,
-    h: 3600,
-    d: 86400,
-    y: 31536000,
-};
-// tslint:enable:object-literal-sort-keys
+const specialValues = new Map<string, number>([
+    ["n/a", -1],
+    ["just now", 0],
+]);
+
+const suffixes = new Map<string, number>([
+    ["s", 1],
+    ["m", 60],
+    ["h", 3600],
+    ["d", 86400],
+    ["y", 31536000],
+]);
 
 /**
- * Helper function to parse time strings (Mainly on the profile pages) into seconds.<br />
- * For example: <code>2m ago</code> => <code>120</code>
+ * Helper function to parse relative time strings (mainly on profile pages) into seconds.
+ * For example: `2m ago` => `120`.
  *
- * @function
- * @param {string} text The string of text to parse. ie <code>5s ago</code>
- * @throws {ChatExchangeError} If the string doesn't match the format suffix (s/m/h/d/y).
- * @returns {number} The number
+ * @param value The string of text to parse, e.g. `5s ago`
+ * @throws {ChatExchangeError} If the string does not match a recognized format/suffix.
+ * @returns The number of seconds (or `-1` for `n/a`, `0` for `just now`)
  */
 export const parseAgoString = <T extends { toString(): string }>(
     value: T
 ): number => {
-    const text = value.toString();
+    const text = value.toString().trim().toLowerCase();
 
-    const valMap: Record<string, number> = {
-        "n/a": -1,
-        "just now": 0,
-    };
-
-    const val = valMap[text];
-    if (val !== void 0) return val;
-
-    const [str] = text.split(" ");
-
-    const char = str.slice(-1);
-
-    if (suffixes[char] === void 0) {
-        throw new ChatExchangeError(`Suffix Character Unrecognized: ${char}`);
+    const special = specialValues.get(text);
+    if (special !== undefined) {
+        return special;
     }
 
-    const time = parseInt(str.slice(0, -1), 10);
+    const [str = ""] = text.split(/\s+/);
+    const match = /^(\d+)([a-z])$/.exec(str);
+    if (!match) {
+        throw new ChatExchangeError(`Unrecognized time string: ${text}`);
+    }
 
-    return time * suffixes[char];
+    const [, amountStr, unit] = match;
+    const multiplier = suffixes.get(unit);
+    if (multiplier === undefined) {
+        throw new ChatExchangeError(`Suffix Character Unrecognized: ${unit}`);
+    }
+
+    return parseInt(amountStr, 10) * multiplier;
+};
+
+/**
+ * Extracts a retry delay in milliseconds from a Stack Exchange HTTP 409 throttle response.
+ * Example: `"You can perform this action again in 3 seconds."` => `3000`.
+ *
+ * @param body The HTTP response body text
+ * @returns Delay in milliseconds, or `undefined` if the body is not a throttle message
+ */
+export const parseThrottleDelay = (body: string): number | undefined => {
+    const match = /perform this action again in\s+(\d+)\s+second/i.exec(body);
+    if (!match) {
+        return undefined;
+    }
+
+    const seconds = parseInt(match[1], 10);
+    if (Number.isNaN(seconds) || seconds < 0) {
+        return undefined;
+    }
+
+    return seconds * 1_000;
+};
+
+/**
+ * Decodes HTML message content into trimmed plain text.
+ *
+ * @param html Raw HTML message string
+ * @returns Decoded, trimmed plain text
+ */
+export const decodeHtmlToText = (html: string): string => {
+    const $ = cheerio.load(`<div id="ce-root">${html}</div>`);
+    return $("#ce-root").text().trim();
 };

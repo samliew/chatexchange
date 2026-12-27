@@ -1,30 +1,27 @@
-import { ITranscriptData } from "./Browser";
-import Client from "./Client";
+import type { ITranscriptData } from "./Browser";
+import type Client from "./Client";
 import ChatExchangeError from "./Exceptions/ChatExchangeError";
-import Room from "./Room";
-import User from "./User";
-import { lazy } from "./utils";
-
-//allows the use of string indexes without assertions
-interface Message {
-    [x: string]: unknown;
-}
+import InvalidArgumentError from "./Exceptions/InvalidArgumentError";
+import type Room from "./Room";
+import type User from "./User";
+import { decodeHtmlToText, lazy } from "./utils";
 
 /**
- * Represents a message that was sent in a chatroom
- * @class
+ * Represents a message that was sent in a chatroom.
  */
 class Message {
     #client: Client;
     #room?: Room;
-    #transcriptData?: Partial<ITranscriptData>;
+    #transcriptData: Partial<ITranscriptData>;
+    #scraped = false;
+    #scrapePromise?: Promise<void>;
 
     /**
-     * @summary Creates an instance of Message.
-     * @param {Client} client The client associated with this message (undefined if not a message type)
-     * @param {number|undefined} id The ID of the message
-     * @param {Partial<ITranscriptData>} attrs Extra attributes that should be assigned to this message
-     * @constructor
+     * Creates an instance of Message.
+     *
+     * @param client The client associated with this message
+     * @param id The ID of the message (undefined for non-message WebSocket events)
+     * @param attrs Extra attributes already known for this message
      */
     constructor(
         client: Client,
@@ -32,77 +29,73 @@ class Message {
         attrs: Partial<ITranscriptData> = {}
     ) {
         this.#client = client;
-        this.#transcriptData = attrs;
+        this.#transcriptData = { ...attrs };
     }
 
     /**
-     * The room associated with this message
-     *
-     * @readonly
-     * @type {Promise<Room>}
-     * @memberof Message
+     * The room associated with this message.
      */
     get room(): Promise<Room> {
         return lazy<Room>(
             () => this.#room,
-            /* istanbul ignore next */
-            () => this._setRoom()
+            () => this.#setRoom()
         );
     }
 
     /**
-     * The room ID associated with this message
-     *
-     * @readonly
-     * @type {Promise<number>}
-     * @memberof Message
+     * The room ID associated with this message.
      */
     get roomId(): Promise<number> {
         return lazy<number>(
-            () => this.#transcriptData?.roomId,
+            () => this.#transcriptData.roomId,
             () => this.#scrapeTranscript()
         );
     }
 
     /**
-     * The actual text content of the message. This will be raw HTML as
-     * parsed by the server
-     *
-     * @readonly
-     * @type {Promise<string>}
-     * @memberof Message
+     * The raw HTML content of the message as rendered by the server.
      */
     get content(): Promise<string> {
         return lazy<string>(
-            () => this.#transcriptData?.content,
+            () => this.#transcriptData.content,
             () => this.#scrapeTranscript()
         );
     }
 
     /**
-     * The user associated with this message
-     *
-     * @readonly
-     * @type {Promise<User>}
-     * @memberof Message
+     * Decoded, trimmed plain-text representation of the message content.
+     */
+    get plainContent(): Promise<string> {
+        return this.content.then((html) => decodeHtmlToText(html));
+    }
+
+    /**
+     * The user associated with this message.
      */
     get user(): Promise<User> {
         return lazy<User>(
-            () => this.#transcriptData?.user,
+            () => this.#transcriptData.user,
             () => this.#scrapeTranscript()
         );
     }
 
-    get parentMessageId(): Promise<number> {
+    /**
+     * The parent message ID if this message is a reply, or `undefined` otherwise.
+     */
+    get parentMessageId(): Promise<number | undefined> {
         return lazy<number>(
-            () => this.#transcriptData?.parentMessageId,
-            () => this.#scrapeTranscript()
+            () => this.#transcriptData.parentMessageId,
+            async () => {
+                if (!this.#scraped) {
+                    await this.#scrapeTranscript();
+                }
+            },
+            { allowUndefined: true }
         );
     }
 
-    private async _setRoom() {
+    async #setRoom(): Promise<void> {
         const roomId = await this.roomId;
-
         this.#room = this.#client.getRoom(roomId);
     }
 
@@ -111,17 +104,24 @@ class Message {
             throw new ChatExchangeError("This is not a valid message.");
         }
 
-        this.#transcriptData = await this.#client.getTranscript(this);
+        if (!this.#scrapePromise) {
+            this.#scrapePromise = (async () => {
+                this.#transcriptData = await this.#client.getTranscript(this);
+                this.#scraped = true;
+            })().finally(() => {
+                this.#scrapePromise = undefined;
+            });
+        }
+
+        return this.#scrapePromise;
     }
 
     /**
-     * Send a reply to this message, replying to the user
-     * (This will ping the user)
+     * Sends a reply to this message, pinging the original author.
      *
-     * @param {string} message The message to send
-     * @returns {Promise<Message>} A promise that contains the Message object that was sent
-     * @throws {InvalidArgumentError} If message > 500 character, empty, or isn't a string.
-     * @memberof Message
+     * @param message The message text to send
+     * @throws {ChatExchangeError} If this message has no valid ID
+     * @throws {InvalidArgumentError} If message is not a non-empty string or exceeds single-line length limit
      */
     public async reply(message: string): Promise<Message> {
         if (!this.id) {
@@ -130,27 +130,29 @@ class Message {
             );
         }
 
+        if (typeof message !== "string") {
+            throw new InvalidArgumentError("Message should be a string.");
+        }
+
+        if (message.trim().length === 0) {
+            throw new InvalidArgumentError(
+                "Unable to send message because it was empty."
+            );
+        }
+
         const room = await this.room;
-
-        const res = await room.sendMessage(`:${this.id} ${message}`);
-
-        return res;
+        return room.sendMessage(`:${this.id} ${message}`);
     }
 
     /**
-     * Fetches the parent message from this message, or undefined
-     * if there is no message
-     *
-     * @returns {Promise<Message|undefined>} Promise
-     * @memberof Message
+     * Fetches the parent message if this message is a reply, or `undefined` otherwise.
      */
     public async parent(): Promise<Message | undefined> {
         const parentId = await this.parentMessageId;
-
-        //TODO: rethink - is 0 really the best option when no parent is present?
         if (parentId) {
             return new Message(this.#client, parentId);
         }
+        return undefined;
     }
 }
 

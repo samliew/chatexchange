@@ -1,6 +1,6 @@
 name: "Publish"
 
-# the workflow is only triggered on version tag pushes to the master branch
+# Triggered on version tag pushes
 on:
   push:
     tags:
@@ -8,27 +8,27 @@ on:
 
 jobs:
   publish-npm:
-    # running only on tag pushes
     if: ${{ github.ref_type == 'tag' }}
-
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v2
-      - name: Using Node 16
-        uses: actions/setup-node@v2
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
         with:
-          node-version: 16
+          node-version: "22"
           registry-url: "https://registry.npmjs.org"
-      - name: Update npm version
-        run: npm install -g npm@7.x # stop showing warnings about the lockfile
+          cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Run tests
-        run: npm test
-      - if: ${{ success() }}
+      - name: Lint, type-check, test, and build
         run: |
-          npm config set //registry.npmjs.org/:_authToken=$NODE_AUTH_TOKEN
-          npm publish --access public
+          npm run lint
+          npm run typecheck
+          npm run test:ci
+          npm run build
+      - name: Publish to npm
+        if: ${{ success() }}
+        run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

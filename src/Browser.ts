@@ -1,23 +1,18 @@
 import * as cheerio from "cheerio";
-import got, { Method, OptionsOfJSONResponseBody } from "got";
-import { Cookie, CookieJar } from "tough-cookie";
-import { URL } from "url";
+import { Cookie, CookieJar, type SerializedCookieJar } from "tough-cookie";
+import { URL, URLSearchParams } from "url";
 import WebSocket from "ws";
 import Client, { isAllowedHost, type Host } from "./Client";
 import ChatExchangeError from "./Exceptions/ChatExchangeError";
+import InvalidArgumentError from "./Exceptions/InvalidArgumentError";
 import LoginError from "./Exceptions/LoginError";
 import ScrapingError from "./Exceptions/ScrapingError";
 import Message from "./Message";
-import type Room from "./Room.js";
+import type Room from "./Room";
+import type { ResolvedClientOptions } from "./types";
 import User from "./User";
-import { arrayToKvp, lazy, parseAgoString } from "./utils";
+import { delay, lazy, parseAgoString, parseThrottleDelay } from "./utils";
 import type { ChatEventsResponse } from "./WebsocketEvent";
-
-got.extend({
-    followRedirect: false,
-    headers: { "User-Agent": "Node.js/ChatExchange" },
-    decompress: true,
-});
 
 export interface IProfileData {
     id: number;
@@ -45,7 +40,7 @@ export interface ITranscriptData {
 }
 
 export interface IRoomSave {
-    defaultAccess?: "read-only" | "read-write",
+    defaultAccess?: "read-only" | "read-write";
     description: string;
     host: Host;
     name: string;
@@ -58,54 +53,95 @@ export enum DeleteMessageStatus {
     SUCCESS = 0,
     TOO_OLD = 1,
     DELETED = 2,
-    UNKNOWN = 4
+    UNKNOWN = 4,
 }
 
+const DELETE_STATUS_MAP = new Map<string, DeleteMessageStatus>([
+    ["ok", DeleteMessageStatus.SUCCESS],
+    ["It is too late to delete this message", DeleteMessageStatus.TOO_OLD],
+    ["This message has already been deleted.", DeleteMessageStatus.DELETED],
+]);
+
 interface RequestOptions {
-    /** request method (i.e. "get") */
-    method?: Method,
-    /** request body */
-    data?: Record<string, unknown>,
+    /** HTTP method (defaults to "GET") */
+    method?: string;
+    /** Form body fields for non-GET requests */
+    data?: Record<string, unknown>;
     /** HTTP error status codes (>= 400) to not throw on */
     mutedStatusCodes?: number[];
-    /** query string parameters */
-    params?: Record<string, string | number | boolean>,
-    /** Content-Type header config (JSON or plain text) */
-    type?: ContentType,
+    /** Query string parameters */
+    params?: Record<string, string | number | boolean>;
+    /** Expected response body format (JSON or plain text) */
+    type?: ContentType;
+    /** Optional cookie jar override (used for atomic login verification) */
+    cookieJar?: CookieJar;
 }
+
+interface HttpResponse<T> {
+    statusCode: number;
+    headers: Headers;
+    body: T;
+}
+
+const parseFormattedNumber = (raw: string | undefined, fallback = 0): number => {
+    if (!raw) {
+        return fallback;
+    }
+
+    const cleaned = raw.replace(/,/g, "").trim();
+    if (!cleaned) {
+        return fallback;
+    }
+
+    const parsed = Number(cleaned);
+    return Number.isNaN(parsed) ? fallback : parsed;
+};
+
+const resolveParentHost = (parentSite?: string): Host | undefined => {
+    if (!parentSite) {
+        return undefined;
+    }
+
+    if (isAllowedHost(parentSite)) {
+        return parentSite;
+    }
+
+    if (parentSite.endsWith(".stackoverflow.com")) {
+        return "stackoverflow.com";
+    }
+
+    return "stackexchange.com";
+};
 
 /**
  * Used internally by {@link Client} to provide the low-level
- * interaction with SE servers.
- *
- * @class Browser
- * @property {boolean} loggedIn User logged in
+ * HTTP, scraping, and WebSocket interaction with Stack Exchange servers.
  */
 export class Browser {
     public loggedIn = false;
 
     #client: Client;
+    #options: ResolvedClientOptions;
     #cookieJar: CookieJar;
     #fkey?: string;
     #userId?: number;
     #userName?: string;
+    #authUpdatePromise?: Promise<void>;
 
     /**
-     * @private
-     * @summary internal <roomId, time> Map (needed for watchRoom)
+     * Internal `<roomId, time>` map needed for `watchRoom`.
      */
     #times: Map<number, number> = new Map();
 
     constructor(client: Client) {
         this.#client = client;
+        this.#options = client.options;
         this.#cookieJar = new CookieJar();
         client.browser = this;
     }
 
     /**
-     * @summary getter for login host domain name
-     * @returns {string}
-     * @memberof Browser#
+     * Getter for login host domain name.
      */
     public get loginHost(): Host {
         const { host } = this.#client;
@@ -113,18 +149,14 @@ export class Browser {
     }
 
     /**
-     * @summary proxy getter for the chat host URL
-     * @returns {string}
-     * @memberof Browser#
+     * Proxy getter for the chat host URL.
      */
     public get root(): string {
         return this.#client.root;
     }
 
     /**
-     * @summary The chat key for use with ws-auth, and other authy endpoints
-     * @returns {Promise<string>}
-     * @memberof Browser#
+     * The chat key for use with `ws-auth` and other authenticated endpoints.
      */
     public get chatFKey(): Promise<string> {
         return lazy<string>(
@@ -134,9 +166,7 @@ export class Browser {
     }
 
     /**
-     * @summary The user id of the logged in user
-     * @returns {Promise<number>}
-     * @memberof Browser#
+     * The user ID of the logged-in user.
      */
     public get userId(): Promise<number> {
         return lazy<number>(
@@ -146,9 +176,7 @@ export class Browser {
     }
 
     /**
-     * @summary The user name of the logged in user
-     * @returns {Promise<string>}
-     * @memberof Browser#
+     * The display name of the logged-in user.
      */
     public get userName(): Promise<string> {
         return lazy<string>(
@@ -158,92 +186,132 @@ export class Browser {
     }
 
     /**
-     * Attempts to login to stack exchange, using the provided
-     * cookie jar string, which was retrieved from the {@Link Browser#login}
-     * method.
+     * Updates the cached last-event timestamp for a room (used on WebSocket reconnects).
+     */
+    public updateRoomTime(roomId: number, time: number): void {
+        if (Number.isFinite(time) && time > 0) {
+            this.#times.set(roomId, time);
+        }
+    }
+
+    /**
+     * Attempts to log in to Stack Exchange using a serialized cookie jar
+     * previously returned by {@link Browser.login}.
      *
-     * @param {string|CookieJar.Serialized} cookie A cookie jar string
-     * @returns {Promise<void>} A promise that completes with the user logs in
-     * @memberof Browser#
+     * Verifies both the presence of an `acct` cookie and an authenticated chat
+     * session via `chats/join/favorite`, committing state atomically only on success.
      */
     public async loginCookie(
-        cookie: string | CookieJar.Serialized
+        cookie: string | SerializedCookieJar
     ): Promise<void> {
-        this.#cookieJar = CookieJar.deserializeSync(cookie);
-
-        const [, $] = await this.#get$(`https://${this.#client.host}/`);
-
-        const res = $("input[name=fkey]:not([value=''])");
-
-        if (res.length === 0) {
+        let candidateJar: CookieJar;
+        try {
+            candidateJar = CookieJar.deserializeSync(cookie);
+        } catch (err) {
             throw new LoginError(
-                "Login with acct string could not be verified, try credential login instead.",
-                { cookie }
+                `Invalid cookie jar format: ${err instanceof Error ? err.message : String(err)}`
             );
         }
 
+        const acctCookie = await this.#findCookieInJar(candidateJar, "acct");
+        if (!acctCookie) {
+            throw new LoginError(
+                "Login with cookie jar failed: missing acct cookie."
+            );
+        }
+
+        const [, $] = await this.#get$("chats/join/favorite", {
+            cookieJar: candidateJar,
+        });
+
+        let fkey: string;
+        let user: { id: number; name: string };
+        try {
+            fkey = this.#extractFKey($);
+            user = this.#extractUser($);
+        } catch {
+            throw new LoginError(
+                "Login with cookie jar could not be verified, try credential login instead."
+            );
+        }
+
+        this.#cookieJar = candidateJar;
+        this.#fkey = fkey;
+        this.#userId = user.id;
+        this.#userName = user.name;
+        this.#times.clear();
         this.loggedIn = true;
     }
 
     /**
-     * Attempts to login to stack exchange, using the provided
-     * email and password. Returns a cookie jar string, which
-     * you can pass back in to loginCookieJar for use with further
-     * logins.
-     *
-     * @param {string} email Email
-     * @param {string} password Password
-     * @returns {Promise<string>} A cookie jar containing account pertitent details.
-     * @memberof Browser#
+     * Attempts to log in to Stack Exchange using the provided email and password.
+     * Returns a serialized cookie jar string suitable for {@link Browser.loginCookie}.
      */
     public async login(email: string, password: string): Promise<string> {
         const { loginHost } = this;
-
         const loginUrl = `https://${loginHost}/users/login`;
+        const candidateJar = new CookieJar();
 
-        const fkey = await this.#scrapeFkey("users/login");
+        const fkey = await this.#scrapeFkey("users/login", candidateJar);
 
-        await this.#post(loginUrl, { data: { email, fkey, password }, type: "text" });
+        await this.#post<string>(loginUrl, {
+            data: { email, fkey, password },
+            type: "text",
+            cookieJar: candidateJar,
+        });
 
-        const acctCookie = await this.#getCookie("acct");
-
-        if (typeof acctCookie === "undefined") {
+        const acctCookie = await this.#findCookieInJar(candidateJar, "acct");
+        if (!acctCookie) {
             throw new LoginError(
-                "failed to get acct cookie from Stack Exchange OpenID, check creds provided for accuracy",
-                { email, password }
+                "Failed to get acct cookie from Stack Exchange OpenID, check creds provided for accuracy.",
+                { email }
             );
         }
 
+        this.#cookieJar = candidateJar;
+        this.#fkey = undefined;
+        this.#userId = undefined;
+        this.#userName = undefined;
+        this.#times.clear();
         this.loggedIn = true;
 
-        return JSON.stringify(this.#cookieJar);
+        return JSON.stringify(this.#cookieJar.serializeSync());
     }
 
     /**
-     * @summary attempts to logout from the Stack Exchange network
-     * @returns {Promise<boolean>} status of the logout attempt
-     * @memberof Browser#
+     * Attempts to log out from the Stack Exchange network and clears session state on success.
      */
     public async logout(): Promise<boolean> {
         const { loginHost } = this;
-
         const logoutUrl = `https://${loginHost}/users/logout`;
 
-        const fkey = await this.#scrapeFkey("users/logout");
+        const fkey = await this.#scrapeFkey("users/logout", this.#cookieJar);
 
-        const res = await this.#post(logoutUrl, { data: { fkey }, type: "text" });
+        const res = await this.#post<string>(logoutUrl, {
+            data: { fkey },
+            type: "text",
+        });
 
-        return (this.loggedIn = res.statusCode === 200);
+        const isSuccess = res.statusCode === 200 || res.statusCode === 302;
+        if (isSuccess) {
+            this.loggedIn = false;
+            this.#fkey = undefined;
+            this.#userId = undefined;
+            this.#userName = undefined;
+            this.#times.clear();
+            this.#cookieJar = new CookieJar();
+        }
+
+        return isSuccess;
     }
 
     /**
-     * @summary attempts to create a {@link Room}
-     * @param config room configuration options
+     * Attempts to create a {@link Room}.
      */
     public async createRoom(config: IRoomSave): Promise<number> {
         const { tags = [], defaultAccess = "read-write" } = config;
 
-        const res = await this.#postKeyed("rooms/save", {
+        const res = await this.#postKeyed<string>("rooms/save", {
             data: {
                 ...config,
                 host: `chat.${config.host}`,
@@ -251,57 +319,59 @@ export class Browser {
                 noDupeCheck: true,
                 tags: tags.join(" "),
             },
+            type: "text",
         });
 
-        // this is not a mistake
-        if(res.statusCode !== 302 || !res.headers.location) {
-            throw new ChatExchangeError("failed to create a room");
+        const location = res.headers.get("location");
+        // SE redirects (302) to the newly created room info page on success
+        if (res.statusCode !== 302 || !location) {
+            throw new ChatExchangeError("Failed to create a room.");
         }
 
-        const [, roomId] = res.headers.location.match(/rooms\/info\/(\d+)/) || [];
-
-        const numericRoomId = +roomId;
-        if(!numericRoomId) {
-            throw new ChatExchangeError("failed to get created room id");
+        const [, roomId] = /rooms\/info\/(\d+)/.exec(location) || [];
+        const numericRoomId = Number(roomId);
+        if (!numericRoomId) {
+            throw new ChatExchangeError("Failed to get created room id.");
         }
 
         return numericRoomId;
     }
 
     /**
-     * @summary attempts to update a {@link Room}
-     * @param roomId id of the room to update
-     * @param config room configuration options
+     * Attempts to update an existing {@link Room}.
      */
     public async updateRoom(
         roomId: number,
-        config: IRoomSave,
+        config: IRoomSave
     ): Promise<number> {
+        if (!Number.isInteger(roomId) || roomId <= 0) {
+            throw new InvalidArgumentError("Room ID must be a positive integer.");
+        }
+
         const { tags = [], defaultAccess = "read-write" } = config;
 
-        const res = await this.#postKeyed("rooms/save", {
+        const res = await this.#postKeyed<string>("rooms/save", {
             data: {
                 ...config,
+                roomId,
                 host: `chat.${config.host}`,
                 defaultAccess,
                 noDupeCheck: true,
                 tags: tags.join(" "),
             },
+            type: "text",
         });
 
-        // this is not a mistake
-        if(res.statusCode !== 302 || !res.headers.location) {
-            throw new ChatExchangeError("failed to update a room");
+        const location = res.headers.get("location");
+        if (res.statusCode !== 302 || !location) {
+            throw new ChatExchangeError("Failed to update a room.");
         }
 
         return roomId;
     }
 
     /**
-     * @summary Joins a given room
-     * @param room The room or room ID to join
-     * @returns {Promise<boolean>} A promise that resolves when the user has successfully joined the room
-     * @memberof Browser#
+     * Joins a given room and records its initial event timestamp.
      */
     public async joinRoom(room: number | Room): Promise<boolean> {
         const id = typeof room === "number" ? room : room.id;
@@ -313,107 +383,109 @@ export class Browser {
                     mode: "Messages",
                     msgCount: 100,
                     since: 0,
-                }
+                },
+                type: "json",
             }
         );
 
-        // https://github.com/samliew/chatexchange/issues/207
-        const parsedBody = typeof body === "string" ? JSON.parse(body) : body;
+        if (typeof body?.time !== "number") {
+            throw new ChatExchangeError(
+                `Missing time key in joinRoom response for room ${id}.`
+            );
+        }
 
-        const { time } = parsedBody;
-        this.#times.set(id, time);
+        this.#times.set(id, body.time);
         return statusCode === 200;
     }
 
     /**
-     * @summary Leaves a given room
-     * @param room The room or room ID to leave
-     * @returns {Promise<boolean>} A promise that resolves when the user leaves the room
-     * @memberof Browser#
+     * Leaves a given room.
      */
     public async leaveRoom(room: number | Room): Promise<boolean> {
         const id = typeof room === "number" ? room : room.id;
 
-        const { statusCode } = await this.#postKeyed<ChatEventsResponse>(
+        const { statusCode } = await this.#postKeyed<string>(
             `chats/leave/${id}`,
-            { data: { quiet: true } }
+            { data: { quiet: true }, type: "text" }
         );
 
         const isSuccess = statusCode === 200;
-        if (isSuccess) this.#times.delete(id);
+        if (isSuccess) {
+            this.#times.delete(id);
+        }
         return isSuccess;
     }
 
     /**
-     * @summary Leaves all rooms
-     * @returns {Promise<boolean>} A promise resolving when the user leaves all rooms
-     * @memberof Browser#
+     * Leaves all rooms on the current chat server.
      */
     public async leaveAllRooms(): Promise<boolean> {
-        const { statusCode } = await this.#postKeyed<ChatEventsResponse>(
-            `chats/leave/all`,
-            { data: { quiet: true } }
+        const { statusCode } = await this.#postKeyed<string>(
+            "chats/leave/all",
+            { data: { quiet: true }, type: "text" }
         );
 
         const isSuccess = statusCode === 200;
-        if (isSuccess) this.#times.clear();
+        if (isSuccess) {
+            this.#times.clear();
+        }
         return isSuccess;
     }
 
     /**
-     * @summary lists users in a given room
-     * @param room The room or room ID
+     * Lists users currently in a given room.
      */
     public async listUsers(room: number | Room): Promise<User[]> {
         const { root } = this;
-
         const roomid = typeof room === "number" ? room : room.id;
 
         const [, $] = await this.#get$(`${root}rooms/info/${roomid}`, {
             params: {
                 id: roomid,
-                tag: "general",
+                tab: "general",
                 users: "current",
-            }
+            },
         });
 
         const client = this.#client;
-
         const users: User[] = [];
 
         $("#room-usercards .usercard").each((_, card) => {
-            const userName = $(card).find(".user-header")?.attr("title") || "";
-            const name = userName.replace(/\s\u2666$/, '');
+            const userName = $(card).find(".user-header").attr("title") || "";
+            const name = userName.replace(/\s*\u2666$/, "").trim();
 
-            const userLink = $(card).find(`.user-header a[href*="/users/"]`)?.attr("href") || "";
-            const [, userId] = /(\d+)/.exec(userLink) || [];
-            if (Number.isNaN(+userId)) return;
+            const userLink =
+                $(card).find('.user-header a[href*="/users/"]').attr("href") ||
+                "";
+            const [, rawUserId] = /\/users\/(-?\d+)/.exec(userLink) || [];
+            if (!rawUserId) {
+                return;
+            }
 
-            const about = $(card).find(".user-message-info")?.attr("title") || "";
+            const parsedId = Number(rawUserId);
+            if (Number.isNaN(parsedId)) {
+                return;
+            }
 
-            const isModerator = !!$(card).find(".user-header .moderator").length;
+            const about = $(card).find(".user-message-info").attr("title") || "";
+            const isModerator =
+                $(card).find(".user-header .moderator").length > 0 ||
+                userName.includes("\u2666");
 
-            users.push(new User(client, +userId, { about, isModerator, name, }));
+            users.push(
+                client.getUser(parsedId, { about, isModerator, name })
+            );
         });
 
         return users;
     }
 
     /**
-     * @summary Watch a room, and returns the websocket
-     * @param room The room or room ID to join
-     * @returns {Promise<WebSocket>} The websocket of this room
-     * @memberof Browser#
+     * Connects to a room's WebSocket and resolves once the connection is open.
      */
     public async watchRoom(room: number | Room): Promise<WebSocket> {
         const { root } = this;
-
         const roomid = typeof room === "number" ? room : room.id;
-
-        const { body } = await this.#postKeyed<{ url: string; }>(
-            "ws-auth",
-            { data: { roomid, } }
-        );
 
         const l = this.#times.get(roomid);
         if (!l) {
@@ -426,67 +498,117 @@ export class Browser {
             );
         }
 
-        // https://github.com/samliew/chatexchange/issues/207
-        const parsedBody = typeof body === "string" ? JSON.parse(body) : body;
+        const { body } = await this.#postKeyed<{ url?: string }>("ws-auth", {
+            data: { roomid },
+            type: "json",
+        });
 
-        const { url } = parsedBody;
-        if(!url) {
-            throw new ChatExchangeError(`missing URL in the ws-auth response:\n${body}`);
+        const url = body?.url;
+        if (!url) {
+            throw new ChatExchangeError(
+                `Missing URL in the ws-auth response: ${JSON.stringify(body)}`
+            );
         }
 
         const address = new URL(url);
         address.searchParams.append("l", l.toString());
 
-        const ws = new WebSocket(address, { origin: root });
+        const origin = new URL(root).origin;
+        const ws = new WebSocket(address, { origin });
 
-        // simple instantiation of WebSocket does not guarantee its readiness
-        // only after the "open" event fires, a WebSocket is ready for data transfer
-        // awaiting a promise till this happens ensures the returned WS is ready
-        await new Promise((r) => ws.once("open", r));
+        await this.#waitForSocketOpen(ws, roomid);
 
         return ws;
     }
 
     /**
-     * @summary Fetches a given user's profile
-     * @param user The user or user ID to fetch
-     * @returns {Promise<IProfileData>} The profile object
-     * @memberof Browser#
+     * Fetches and scrapes a given user's chat profile.
      */
     public async getProfile(user: number | User): Promise<IProfileData> {
         const userId = typeof user === "number" ? user : user.id;
 
-        const [code, $] = await this.#get$(`users/${userId}`, { mutedStatusCodes: [404] });
+        const [code, $] = await this.#get$(`users/${userId}`, {
+            mutedStatusCodes: [404],
+        });
 
         if (code === 404) {
             throw new ScrapingError(`failed to get user #${userId}`, $.html());
         }
 
-        const name = $("h1").text();
-        const isModerator = $(".user-status").first().text().includes("♦");
+        const name = $("h1").first().text().trim();
+        const isModerator = $(".user-status").first().text().includes("\u2666");
 
-        const roomCount = Number($(".user-room-count-xxl").text());
-        const messageCount = Number($(".user-message-count-xxl").text());
+        const roomCount = parseFormattedNumber($(".user-room-count-xxl").text());
+        const messageCount = parseFormattedNumber(
+            $(".user-message-count-xxl").text()
+        );
 
-        const repElems = $(".reputation-score");
+        const repElems = $(".reputation-score").first();
+        const reputation =
+            parseFormattedNumber(repElems.attr("title"), 1) || 1;
 
-        const reputation = Number(repElems.attr("title") || "1") || 1;
+        const stats = new Map<string, string>();
+        let parentHref: string | undefined;
 
-        const statsCells = $(".user-keycell,.user-valuecell");
+        const extractKey = ($keyCell: ReturnType<cheerio.CheerioAPI>) => {
+            const cloned = $keyCell.clone();
+            cloned.find("#edit-message-container").remove();
+            return cloned.text().trim().replace(/\s+/g, " ").toLowerCase();
+        };
 
-        // Filter out only text (Ignore HTML entirely)
-        const statsElements: string[] = statsCells
-            .map((_i, el) => $(el).text().trim().replace(/\s{2,}[\w\s()]*/u, ""))
-            .get();
+        const statRows = $("table.user-stats tr");
+        if (statRows.length > 0) {
+            statRows.each((_, row) => {
+                const $keyCell = $(row).find(".user-keycell").first();
+                const $valCell = $(row).find(".user-valuecell").first();
+                if ($keyCell.length === 0 || $valCell.length === 0) {
+                    return;
+                }
 
-        const {
-            about,
-            "last message": lmsg,
-            "last seen": lseen,
-        } = arrayToKvp(statsElements);
+                const key = extractKey($keyCell);
+                stats.set(key, $valCell.text().trim());
 
-        const lastMessage = lmsg !== void 0 ? parseAgoString(lmsg) : -1;
-        const lastSeen = lseen !== void 0 ? parseAgoString(lseen) : -1;
+                if (key === "parent user") {
+                    parentHref = $valCell
+                        .find("a[href*='/users/']")
+                        .attr("href")
+                        ?.trim();
+                }
+            });
+        } else {
+            $(".user-keycell").each((_, cell) => {
+                const $keyCell = $(cell);
+                const $valCell = $keyCell.next(".user-valuecell");
+                if ($valCell.length === 0) {
+                    return;
+                }
+
+                const key = extractKey($keyCell);
+                stats.set(key, $valCell.text().trim());
+
+                if (key === "parent user") {
+                    parentHref = $valCell
+                        .find("a[href*='/users/']")
+                        .attr("href")
+                        ?.trim();
+                }
+            });
+        }
+
+        const safeParseAgo = (raw?: string): number => {
+            if (raw === undefined) {
+                return -1;
+            }
+            try {
+                return parseAgoString(raw);
+            } catch {
+                return -1;
+            }
+        };
+
+        const about = stats.get("about") ?? "";
+        const lastMessage = safeParseAgo(stats.get("last message"));
+        const lastSeen = safeParseAgo(stats.get("last seen"));
 
         const profile: IProfileData = {
             about,
@@ -500,69 +622,122 @@ export class Browser {
             roomCount,
         };
 
-        const [parentCell] = statsCells.filter((_, el) => $(el).text().trim() === "parent user");
-        const [parentValueCell] = $(parentCell).next();
+        if (parentHref) {
+            const parentIdMatch = /\/users\/(-?\d+)/.exec(parentHref);
+            if (parentIdMatch) {
+                const parsedParentId = parseInt(parentIdMatch[1], 10);
+                if (!Number.isNaN(parsedParentId)) {
+                    profile.parentId = parsedParentId;
+                }
+            }
 
-        const parentHref = $(parentValueCell).find("a[href*='/users/']").attr("href")?.trim();
-
-        // https://regex101.com/r/SqNlXB/1
-        const parentIdUnparsed = parentHref?.replace(/.+?\/users\/(\d+).*$/, "$1");
-        const parentId = parentIdUnparsed && parseInt(parentIdUnparsed, 10);
-        if (parentId) profile.parentId = parentId;
-
-        // https://regex101.com/r/Aqx7Qs/3
-        const parentSite = parentHref?.replace(/(?:https?:|^)\/{2}(.+?)\/users.*?$/, "$1");
-        const parentHost = isAllowedHost(parentSite) ?
-            parentSite :
-            // https://regex101.com/r/i6c9zB/1
-            parentSite?.replace(/^.+?\.(?=stackoverflow|stackexchange)/, "") as Host | undefined;
-
-        profile.parentHost = parentHost;
-        profile.parentSite = parentSite;
+            try {
+                const normalizedHref = parentHref.startsWith("//")
+                    ? `https:${parentHref}`
+                    : parentHref;
+                const parentSite = new URL(
+                    normalizedHref,
+                    "https://stackexchange.com"
+                ).hostname;
+                profile.parentSite = parentSite;
+                profile.parentHost = resolveParentHost(parentSite);
+            } catch {
+                // Ignore malformed parent user URLs
+            }
+        }
 
         return profile;
     }
 
     /**
-     * @summary Scrapes the transcript for a message, and returns the message metadata
-     * @param message The message or message ID to scrape
-     * @returns {Promise<ITranscriptData>}
-     * @memberof Browser#
+     * Scrapes the transcript for a message and returns its metadata.
+     * `content` is returned as raw HTML (consistent with WebSocket events).
      */
-    public async getTranscript(message: number | Message): Promise<ITranscriptData> {
+    public async getTranscript(
+        message: number | Message
+    ): Promise<ITranscriptData> {
         const msgId = typeof message === "number" ? message : message.id;
-        if (!msgId) {
-            throw new ChatExchangeError("cannot get a transcript of an invalid message");
+        if (!msgId || msgId <= 0) {
+            throw new ChatExchangeError(
+                "cannot get a transcript of an invalid message"
+            );
         }
 
-        const [code, $] = await this.#get$(`transcript/message/${msgId}`, { mutedStatusCodes: [404] });
+        const [code, $] = await this.#get$(`transcript/message/${msgId}`, {
+            mutedStatusCodes: [404],
+        });
 
         if (code === 404) {
             throw new ScrapingError(`failed to get message #${msgId}`, $.html());
         }
 
-        const $msg = $(".message.highlight");
-        const $room = $(".room-name a");
+        const $msg = $(".message.highlight").first();
+        if ($msg.length === 0) {
+            throw new ScrapingError(
+                `Unable to locate highlighted message #${msgId}`,
+                $.html(),
+                ".message.highlight"
+            );
+        }
 
-        const $userDiv = $msg.parent().prev(".signature").find(".username a"); // Possible for $userDiv element to be missing for some reason
-        const $monologue = $msg.closest('.monologue'); // Fallback to the monologue element
+        const $room = $(".room-name a").first();
+        const roomHref = $room.attr("href");
+        const roomIdMatch = roomHref
+            ? /\/rooms\/(?:info\/)?(\d+)/.exec(roomHref)
+            : null;
+        if (!roomIdMatch) {
+            throw new ScrapingError(
+                `Unable to locate room info for message #${msgId}`,
+                $.html(),
+                ".room-name a"
+            );
+        }
 
-        const userId = Number($userDiv?.attr("href")?.split("/")[2] ?? $monologue?.attr('class')?.match(/\d+$/)?.pop());
-        const userName = $userDiv.text();
+        const roomId = Number(roomIdMatch[1]);
+        const roomName = $room.text().trim();
 
-        const user = this.#client.getUser(userId, { name: userName });
+        const $userDiv = $msg
+            .parent()
+            .prev(".signature")
+            .find(".username a")
+            .first();
+        const $monologue = $msg.closest(".monologue");
 
-        const roomName = $room.text();
-        const roomId = Number($room.attr("href")!.split("/")[2]); // eslint-disable-line prefer-destructuring
+        const userHref = $userDiv.attr("href");
+        const userIdFromHref = userHref
+            ? /\/users\/(-?\d+)/.exec(userHref)?.[1]
+            : undefined;
+        const userIdFromMonologue = $monologue
+            .attr("class")
+            ?.match(/user-(-?\d+)/)?.[1];
+        const rawUserId = userIdFromHref ?? userIdFromMonologue;
+        const userId = rawUserId !== undefined ? Number(rawUserId) : Number.NaN;
+
+        if (Number.isNaN(userId)) {
+            throw new ScrapingError(
+                `Unable to locate author user ID for message #${msgId}`,
+                $.html(),
+                ".signature .username a"
+            );
+        }
+
+        const userName = $userDiv.text().trim();
+        const user = this.#client.getUser(
+            userId,
+            userName ? { name: userName } : undefined
+        );
 
         const edited = $msg.find(".edits").length > 0;
-        const content = $msg.find(".content").text().trim();
+        const content = $msg.find(".content").html()?.trim() ?? "";
 
-        const replyInfo = $msg.find(".reply-info");
-
-        let parentMessageId;
+        const replyInfo = $msg.find(".reply-info").first();
+        let parentMessageId: number | undefined;
         if (replyInfo.length > 0) {
-            parentMessageId = Number(replyInfo.attr("href")!.split("#")[1]);
+            const replyHref = replyInfo.attr("href") || "";
+            const parentMatch = /#(\d+)/.exec(replyHref);
+            if (parentMatch) {
+                parentMessageId = Number(parentMatch[1]);
+            }
         }
 
         return {
@@ -577,247 +752,370 @@ export class Browser {
     }
 
     /**
-     * @summary Deletes a message
-     * @param {number} messageId ID of the message to delete
+     * Deletes a message by ID.
      */
-    public async deleteMessage(messageId: number): Promise<DeleteMessageStatus> {
-        const { host } = this.#client;
-
+    public async deleteMessage(
+        messageId: number
+    ): Promise<DeleteMessageStatus> {
         const { body } = await this.#postKeyed<string>(
-            `https://chat.${host}/messages/${messageId}/delete`,
+            `messages/${messageId}/delete`,
             { type: "text" }
         );
 
-        const statusMap: Record<string, DeleteMessageStatus> = {
-            "ok": DeleteMessageStatus.SUCCESS,
-            "It is too late to delete this message": DeleteMessageStatus.TOO_OLD,
-            "This message has already been deleted.": DeleteMessageStatus.DELETED
-        };
+        let normalized = body.trim();
+        if (normalized.startsWith('"') && normalized.endsWith('"')) {
+            try {
+                const parsed = JSON.parse(normalized);
+                if (typeof parsed === "string") {
+                    normalized = parsed;
+                }
+            } catch {
+                // Keep raw trimmed string if not valid JSON
+            }
+        }
 
-        return statusMap[body] !== void 0 ?
-            statusMap[body] :
-            DeleteMessageStatus.UNKNOWN;
+        return DELETE_STATUS_MAP.get(normalized) ?? DeleteMessageStatus.UNKNOWN;
     }
 
     /**
-     * @summary Sends a message to a room
-     * @param {number} roomId The room ID to send to
-     * @param {string} text The message to send
-     * @returns {Promise<Message>} A promise that resolves the message that was sent
-     * @memberof Browser#
+     * Sends a message to a room and returns the created {@link Message}.
      */
     public async sendMessage(roomId: number, text: string): Promise<Message> {
-        const { body } = await this.#postKeyed<{ id: number; }>(
+        const { body } = await this.#postKeyed<{ id?: number }>(
             `chats/${roomId}/messages/new`,
-            { data: { text } }
+            { data: { text }, type: "json" }
         );
+
+        if (typeof body?.id !== "number") {
+            throw new ChatExchangeError(
+                `Invalid sendMessage response for room ${roomId}: ${JSON.stringify(body)}`
+            );
+        }
 
         return new Message(this.#client, body.id, { roomId });
     }
 
-    /**
-     * @private
-     *
-     * @summary refreshes user fkey
-     * @param {cheerio.Root} $ Cheerio root element
-     * @returns {string}
-     */
-    #loadFKey($: cheerio.Root): string {
+    async #waitForSocketOpen(ws: WebSocket, roomId: number): Promise<void> {
+        const timeoutMs = this.#options.wsConnectTimeoutMs;
+
+        await new Promise<void>((resolve, reject) => {
+            let timer: NodeJS.Timeout | undefined;
+
+            const cleanup = () => {
+                if (timer) {
+                    clearTimeout(timer);
+                    timer = undefined;
+                }
+                ws.removeListener("open", onOpen);
+                ws.removeListener("error", onError);
+                ws.removeListener("close", onClose);
+            };
+
+            const onOpen = () => {
+                cleanup();
+                resolve();
+            };
+
+            const onError = (err: Error) => {
+                cleanup();
+                reject(
+                    new ChatExchangeError(
+                        `WebSocket connection error for room ${roomId}: ${err.message}`,
+                        { cause: err }
+                    )
+                );
+            };
+
+            const onClose = (code: number) => {
+                cleanup();
+                reject(
+                    new ChatExchangeError(
+                        `WebSocket closed before opening for room ${roomId} (code ${code}).`
+                    )
+                );
+            };
+
+            ws.once("open", onOpen);
+            ws.once("error", onError);
+            ws.once("close", onClose);
+
+            if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+                timer = setTimeout(() => {
+                    cleanup();
+                    ws.terminate();
+                    reject(
+                        new ChatExchangeError(
+                            `WebSocket connection timed out after ${timeoutMs}ms for room ${roomId}.`
+                        )
+                    );
+                }, timeoutMs);
+            }
+        });
+    }
+
+    #extractFKey($: cheerio.CheerioAPI): string {
         const fkeySelector = 'input[name="fkey"]';
+        const rawVal = $(fkeySelector).first().val();
+        const fkey = typeof rawVal === "string" ? rawVal.trim() : "";
 
-        const fkey = $(fkeySelector).val();
-
-        this.#fkey = fkey;
-
-        if (typeof fkey === "undefined") {
-            throw new ScrapingError(
-                "Unable to find fkey",
-                $.html(),
-                fkeySelector
-            );
+        if (!fkey) {
+            throw new ScrapingError("Unable to find fkey", $.html(), fkeySelector);
         }
 
         return fkey;
     }
 
-    /**
-     * @private
-     *
-     * @summary refreshes user info
-     * @param {cheerio.Root} $ Cheerio root element
-     * @returns {number}
-     */
-    #loadUser($: cheerio.Root): number {
-        const userLink = $(".topbar-menu-links a");
+    #extractUser($: cheerio.CheerioAPI): { id: number; name: string } {
+        const selector = '.topbar-menu-links a[href*="/users/"]';
+        const userLink = $(selector).first();
+        const href = userLink.attr("href") || "";
+        const idMatch = /\/users\/(-?\d+)/.exec(href);
 
-        const [, , userId, userName] = userLink.attr("href")?.split("/") || [];
-        const id = Number(userId);
+        if (!idMatch) {
+            throw new ScrapingError(
+                "Unable to find logged-in user link",
+                $.html(),
+                selector
+            );
+        }
 
-        this.#userId = id;
-        this.#userName = userName;
-        return id;
+        const id = Number(idMatch[1]);
+        const name =
+            userLink.text().trim() ||
+            userLink.attr("title")?.trim() ||
+            href.split("/")[3] ||
+            "";
+
+        if (!name) {
+            throw new ScrapingError(
+                "Unable to find logged-in user name",
+                $.html(),
+                selector
+            );
+        }
+
+        return { id, name };
     }
 
-    /**
-     * @private
-     *
-     * @summary refreshes user fkey and user info
-     * @returns {Promise<void>}
-     */
     async #updateChatFKeyAndUser(): Promise<void> {
-        const [, $] = await this.#get$("chats/join/favorite");
-        this.#loadFKey($);
-        this.#loadUser($);
+        if (!this.#authUpdatePromise) {
+            this.#authUpdatePromise = (async () => {
+                const [, $] = await this.#get$("chats/join/favorite");
+                const fkey = this.#extractFKey($);
+                const user = this.#extractUser($);
+                this.#fkey = fkey;
+                this.#userId = user.id;
+                this.#userName = user.name;
+            })().finally(() => {
+                this.#authUpdatePromise = undefined;
+            });
+        }
+
+        return this.#authUpdatePromise;
     }
 
-    /**
-     * @private
-     *
-     * @summary helper for forcing absolute URLs
-     * @param {string} url URL to request
-     * @returns {string}
-     */
-    #forceAbsoluteURL(url: string) {
+    #forceAbsoluteURL(
+        url: string,
+        params?: Record<string, string | number | boolean>
+    ): string {
         const parsed = new URL(url, this.root);
+        if (params) {
+            for (const [k, v] of Object.entries(params)) {
+                parsed.searchParams.set(k, String(v));
+            }
+        }
         return parsed.toString();
     }
 
-    /**
-     * @private
-     *
-     * @summary abstract request helper
-     * @param url request URL
-     * @param config request configuration
-     */
     async #request<T>(
         url: string,
-        config: RequestOptions,
-    ) {
+        config: RequestOptions = {}
+    ): Promise<HttpResponse<T>> {
         const {
             data,
             method = "GET",
-            mutedStatusCodes: muteErrors = [],
+            mutedStatusCodes = [],
             params,
-            type
+            type = "text",
+            cookieJar = this.#cookieJar,
         } = config;
 
-        const options: OptionsOfJSONResponseBody = {
-            cookieJar: this.#cookieJar,
-            method,
-            searchParams: params,
-        };
+        const targetUrl = this.#forceAbsoluteURL(url, params);
+        const upperMethod = method.toUpperCase();
+        const maxAttempts = this.#options.autoRetryOnThrottle
+            ? this.#options.maxThrottleRetries + 1
+            : 1;
 
-        if (type === "json") {
-            options.responseType = "json";
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const headers: Record<string, string> = {
+                "User-Agent": this.#options.userAgent,
+            };
+
+            const cookieHeader = await cookieJar.getCookieString(targetUrl);
+            if (cookieHeader) {
+                headers.Cookie = cookieHeader;
+            }
+
+            const fetchInit: RequestInit = {
+                method: upperMethod,
+                headers,
+                redirect: "manual",
+            };
+
+            if (
+                this.#options.requestTimeoutMs > 0 &&
+                Number.isFinite(this.#options.requestTimeoutMs)
+            ) {
+                fetchInit.signal = AbortSignal.timeout(
+                    this.#options.requestTimeoutMs
+                );
+            }
+
+            if (upperMethod !== "GET" && upperMethod !== "HEAD" && data) {
+                const formBody = new URLSearchParams();
+                for (const [key, value] of Object.entries(data)) {
+                    if (value !== undefined) {
+                        formBody.append(key, String(value));
+                    }
+                }
+                headers["Content-Type"] = "application/x-www-form-urlencoded";
+                fetchInit.body = formBody.toString();
+            }
+
+            let response: Response;
+            try {
+                response = await this.#options.fetch(targetUrl, fetchInit);
+            } catch (err) {
+                throw new ChatExchangeError(
+                    `Network request failed for ${targetUrl}: ${err instanceof Error ? err.message : String(err)}`,
+                    { cause: err }
+                );
+            }
+
+            await this.#storeResponseCookies(response.headers, targetUrl, cookieJar);
+
+            const statusCode = response.status;
+            const rawBody = await response.text();
+
+            if (statusCode === 409 && attempt < maxAttempts) {
+                const throttleDelayMs = parseThrottleDelay(rawBody);
+                if (throttleDelayMs !== undefined) {
+                    const boundedDelay = Math.min(throttleDelayMs, 60_000) + 100;
+                    await delay(boundedDelay);
+                    continue;
+                }
+            }
+
+            if (statusCode >= 400 && !mutedStatusCodes.includes(statusCode)) {
+                throw new ChatExchangeError(
+                    `Remote server threw ${statusCode} error\nURL: ${targetUrl}`
+                );
+            }
+
+            if (type === "json") {
+                try {
+                    const parsed = JSON.parse(rawBody) as T;
+                    return {
+                        statusCode,
+                        headers: response.headers,
+                        body: parsed,
+                    };
+                } catch (err) {
+                    throw new ChatExchangeError(
+                        `Failed to parse JSON response from ${targetUrl}: ${err instanceof Error ? err.message : String(err)}`,
+                        { cause: err }
+                    );
+                }
+            }
+
+            return {
+                statusCode,
+                headers: response.headers,
+                body: rawBody as unknown as T,
+            };
         }
 
-        //ensures empty body is not added on GET requests
-        if (method.toUpperCase() !== "GET") {
-            options.form = data;
-        }
-
-        const res = await got<T>(this.#forceAbsoluteURL(url), options);
-
-        const { statusCode } = res;
-
-        if (statusCode >= 400 && !muteErrors.includes(statusCode)) {
-            throw new ChatExchangeError(
-                `Remote server threw ${res.statusCode} error\nURL: ${url}`
-            );
-        }
-
-        return res;
+        /* istanbul ignore next -- unreachable loop exit */
+        throw new ChatExchangeError(`Request failed for ${targetUrl}`);
     }
 
-    /**
-     * @private
-     *
-     * @summary cheeiro parsed data request helper
-     * @param uri request URI
-     * @param config request configuration
-     */
-    async #get$(uri: string, config: Omit<RequestOptions, "method"> = {}): Promise<[code: number, page: cheerio.Root]> {
-        const res = await this.#request<string>(uri, config);
+    async #storeResponseCookies(
+        headers: Headers,
+        targetUrl: string,
+        cookieJar: CookieJar
+    ): Promise<void> {
+        const setCookies =
+            typeof headers.getSetCookie === "function"
+                ? headers.getSetCookie()
+                : headers.get("set-cookie")
+                  ? [headers.get("set-cookie") as string]
+                  : [];
+
+        for (const rawCookie of setCookies) {
+            await cookieJar.setCookie(rawCookie, targetUrl, {
+                ignoreError: true,
+            });
+        }
+    }
+
+    async #get$(
+        uri: string,
+        config: Omit<RequestOptions, "method"> = {}
+    ): Promise<[code: number, page: cheerio.CheerioAPI]> {
+        const res = await this.#request<string>(uri, {
+            ...config,
+            method: "GET",
+            type: "text",
+        });
         return [res.statusCode, cheerio.load(res.body)];
     }
 
-    /**
-     * @private
-     *
-     * @summary POST request helper
-     * @param uri request URI
-     * @param config request configuration
-     */
-    #post<T>(
-        uri: string,
-        config: Omit<RequestOptions, "method">,
-    ) {
-        return this.#request<T>(uri, { method: "post", ...config });
+    #post<T>(uri: string, config: Omit<RequestOptions, "method">) {
+        return this.#request<T>(uri, { ...config, method: "POST" });
     }
 
-    /**
-     * @private
-     *
-     * @summary POST request helper with fkey parameter set
-     * @param uri request URI
-     * @param confg request configuration
-     */
-    async #postKeyed<T>(
-        uri: string,
-        config: Omit<RequestOptions, "method">,
-    ) {
-        return this.#post<T>(
-            uri,
-            {
-                ...config,
-                data: {
-                    ...config.data,
-                    fkey: await this.chatFKey
-                },
+    async #postKeyed<T>(uri: string, config: Omit<RequestOptions, "method">) {
+        return this.#post<T>(uri, {
+            ...config,
+            data: {
+                ...config.data,
+                fkey: await this.chatFKey,
+            },
+        });
+    }
+
+    async #findCookieInJar(
+        jar: CookieJar,
+        key: string
+    ): Promise<Cookie | undefined> {
+        const hostsToCheck = new Set<string>([
+            `https://${this.loginHost}`,
+            `https://${this.#client.host}`,
+        ]);
+
+        for (const origin of hostsToCheck) {
+            const cookies = await jar.getCookies(origin);
+            const found = cookies.find((cookie) => cookie.key === key);
+            if (found) {
+                return found;
             }
-        );
+        }
+
+        return undefined;
     }
 
-    /**
-     * @private
-     *
-     * @summary gets a cookie by key
-     * @param {string} key cookie key
-     * @returns {Promise<Cookie>}
-     */
-    async #getCookie(key: string) {
-        const cookies = await this.#cookieJar.getCookies(
-            `https://${this.#client.host}`
-        );
-
-        return cookies.find((cookie: Cookie) => cookie.key === key);
-    }
-
-    /**
-     * @private
-     *
-     * @summary gets an fkey value for a given path
-     * @param path path on the {@link Browser#loginHost}
-     *
-     * @throws {ScrapingError} if fkey is missing
-     */
-    async #scrapeFkey(path: string): Promise<string> {
+    async #scrapeFkey(path: string, cookieJar: CookieJar): Promise<string> {
         const { loginHost } = this;
-
         const url = `https://${loginHost}/${path.replace(/^\//, "")}`;
 
-        const [, $] = await this.#get$(url);
+        const [, $] = await this.#get$(url, { cookieJar });
 
         const fkeySelector = 'input[name="fkey"]';
-        const fkeyElem = $(fkeySelector);
-        const fkey = fkeyElem.val();
+        const rawVal = $(fkeySelector).first().val();
+        const fkey = typeof rawVal === "string" ? rawVal.trim() : "";
 
-        if (typeof fkey === "undefined") {
-            throw new ScrapingError(
-                `fkey missing (${path})`,
-                $.html(),
-                fkeySelector
-            );
+        if (!fkey) {
+            throw new ScrapingError(`fkey missing (${path})`, $.html(), fkeySelector);
         }
 
         return fkey;

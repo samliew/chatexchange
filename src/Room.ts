@@ -1,34 +1,55 @@
 import { EventEmitter } from "events";
-import type WebSocket from "ws";
-import { DeleteMessageStatus, type IRoomSave } from "./Browser.js";
+import WebSocket from "ws";
+import { DeleteMessageStatus, type IRoomSave } from "./Browser";
 import type Client from "./Client";
 import InvalidArgumentError from "./Exceptions/InvalidArgumentError";
-import Message from "./Message";
-import User from "./User";
-import { delay } from "./utils";
+import type Message from "./Message";
+import type User from "./User";
 import { ChatEventType } from "./WebsocketEvent";
 
-/* eslint-disable no-underscore-dangle */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 /**
- * Represents a chatroom
- *
- * @extends {EventEmitter}
+ * Represents a Stack Exchange chatroom.
  */
 class Room extends EventEmitter {
     #client: Client;
 
     #socket?: WebSocket;
+    #socketTeardown?: () => void;
+    #watchPromise?: Promise<Room>;
     #ignored: Set<ChatEventType> = new Set();
-    #blocked: Map<number, number> = new Map();
+    #blocked: Map<number, NodeJS.Timeout | null> = new Map();
 
-    leaving = false;
+    public leaving = false;
+
+    /**
+     * Validates a chat message string according to Stack Exchange rules:
+     * - Must be a string
+     * - Cannot be empty or whitespace-only
+     * - Single-line messages cannot exceed 500 characters (multi-line messages may)
+     */
+    public static validateMessage(message: string): void {
+        if (typeof message !== "string") {
+            throw new InvalidArgumentError("Message should be a string.");
+        }
+        if (message.trim().length === 0) {
+            throw new InvalidArgumentError(
+                "Unable to send message because it was empty."
+            );
+        }
+        if (!message.includes("\n") && message.length > 500) {
+            throw new InvalidArgumentError(
+                "Unable to send message because it was longer than 500 characters."
+            );
+        }
+    }
 
     /**
      * Creates an instance of Room.
      *
-     * @param {Client} client The Client instance
-     * @param {number} id The id of the room
-     * @memberof Room
+     * @param client The Client instance
+     * @param id The ID of the room
      */
     constructor(client: Client, public id: number) {
         super();
@@ -36,7 +57,7 @@ class Room extends EventEmitter {
     }
 
     /**
-     * @summary returns the room's transcript URL
+     * Returns the room's transcript URL.
      */
     get transcriptURL(): string {
         const { host } = this.#client;
@@ -45,56 +66,117 @@ class Room extends EventEmitter {
     }
 
     /**
-     * @summary attempts to update the room
-     * @param config {@link Room} configuration options
+     * Returns whether this room currently has an active WebSocket connection.
+     */
+    get isWatching(): boolean {
+        return (
+            this.#socket !== undefined &&
+            (this.#socket.readyState === WebSocket.CONNECTING ||
+                this.#socket.readyState === WebSocket.OPEN)
+        );
+    }
+
+    /**
+     * Attaches a managed WebSocket and its teardown callback (used internally by Client).
+     *
+     * @internal
+     */
+    public attachSocket(socket: WebSocket, teardown: () => void): void {
+        this.#socket = socket;
+        this.#socketTeardown = teardown;
+    }
+
+    /**
+     * Disconnects any active WebSocket and cancels pending reconnect/heartbeat timers.
+     *
+     * @internal
+     */
+    public disconnectSocket(): void {
+        const teardown = this.#socketTeardown;
+        this.#socketTeardown = undefined;
+        const socket = this.#socket;
+        this.#socket = undefined;
+
+        if (teardown) {
+            teardown();
+        } else if (socket) {
+            socket.close();
+        }
+    }
+
+    /**
+     * Attempts to update this room's metadata.
+     * Throws on failure.
      */
     public async update(config: Omit<IRoomSave, "host">): Promise<boolean> {
-        try {
-            await this.#client.updateRoom(this, config);
-            return true;
-        } catch (error) {
-            console.error(error);
-            return false;
-        }
+        await this.#client.updateRoom(this, config);
+        return true;
     }
 
     /**
-     * Blocks a user for a given amount of time (or forever)
+     * Blocks a user from emitting events in this room for `howLong` seconds (or forever).
+     * Calling `block` again for the same user replaces any previous timer.
      *
-     * @param user user to block
-     * @param howLong how long to block the user (in seconds)
-     * @returns {void}
-     * @memberof Room
+     * @param user User or user ID to block
+     * @param howLong Duration in seconds (default: `Infinity`)
      */
     public block(user: number | User, howLong = Infinity): void {
-        const uid = typeof user === "number" ? user : user.id;
-        this.#blocked.set(uid, howLong);
-
-        if (howLong < Infinity) {
-            delay(howLong * 1e3).then(() => this.unblock(uid));
+        if (typeof howLong !== "number" || Number.isNaN(howLong) || howLong < 0) {
+            throw new InvalidArgumentError(
+                "Block duration must be a non-negative number."
+            );
         }
+
+        const uid = typeof user === "number" ? user : user.id;
+
+        const existingTimer = this.#blocked.get(uid);
+        if (existingTimer) {
+            clearTimeout(existingTimer);
+        }
+
+        if (howLong === 0) {
+            this.#blocked.delete(uid);
+            return;
+        }
+
+        if (howLong === Infinity) {
+            this.#blocked.set(uid, null);
+            return;
+        }
+
+        const scheduleUnblock = (remainingMs: number) => {
+            const stepMs = Math.min(remainingMs, MAX_TIMEOUT_MS);
+            const timer = setTimeout(() => {
+                const nextRemaining = remainingMs - stepMs;
+                if (nextRemaining > 0) {
+                    scheduleUnblock(nextRemaining);
+                } else {
+                    this.unblock(uid);
+                }
+            }, stepMs);
+            timer.unref?.();
+            this.#blocked.set(uid, timer);
+        };
+
+        scheduleUnblock(howLong * 1_000);
     }
 
     /**
-     * Unblocks users
-     *
-     * @param users users to unblock
-     * @returns {void}
-     * @memberof Room
+     * Unblocks one or more users and cancels any pending unblock timers.
      */
     public unblock(...users: (number | User)[]): void {
         users.forEach((u) => {
             const uid = typeof u === "number" ? u : u.id;
+            const timer = this.#blocked.get(uid);
+            if (timer) {
+                clearTimeout(timer);
+            }
             this.#blocked.delete(uid);
         });
     }
 
     /**
-     * Checks if a user is blocked
-     *
-     * @param user user to check
-     * @returns {boolean}
-     * @memberof Room
+     * Checks if a user is currently blocked in this room.
      */
     public isBlocked(user: number | User): boolean {
         const uid = typeof user === "number" ? user : user.id;
@@ -102,11 +184,7 @@ class Room extends EventEmitter {
     }
 
     /**
-     * Adds a chat event type to the list of ignored types
-     *
-     * @param {...ChatEventType} eventType event type
-     * @returns {void}
-     * @memberof Room
+     * Adds one or more chat event types to the ignore list.
      */
     public ignore(...eventType: ChatEventType[]): void {
         eventType.forEach((type) => {
@@ -115,11 +193,7 @@ class Room extends EventEmitter {
     }
 
     /**
-     * Removes an event type from the list of ignored types
-     *
-     * @param {...ChatEventType} eventType event type
-     * @returns {void}
-     * @memberof Room
+     * Removes one or more event types from the ignore list.
      */
     public unignore(...eventType: ChatEventType[]): void {
         eventType.forEach((type) => {
@@ -128,34 +202,29 @@ class Room extends EventEmitter {
     }
 
     /**
-     * Checks if an event type is ignored
-     *
-     * @param {ChatEventType} eventType event type
-     * @returns {boolean}
-     * @memberof Room
+     * Checks if an event type is currently ignored.
      */
     public isIgnored(eventType: ChatEventType): boolean {
         return this.#ignored.has(eventType);
     }
 
     /**
-     * @summary exclusively subscribes to a list of events
-     * @param eventType event type
+     * Exclusively subscribes to the specified event types, replacing any previous ignore rules.
      */
     public only(...eventType: ChatEventType[]): void {
         const allow = new Set(eventType);
+        this.#ignored.clear();
 
-        const ignore = Object.values(ChatEventType).filter(
-            (v) => !allow.has(v as ChatEventType)
+        const numericEventTypes = Object.values(ChatEventType).filter(
+            (v): v is ChatEventType => typeof v === "number"
         );
 
-        return this.ignore(...(ignore as ChatEventType[]));
+        const toIgnore = numericEventTypes.filter((v) => !allow.has(v));
+        this.ignore(...toIgnore);
     }
 
     /**
-     * @summary Join a chat room
-     * @returns {Promise<boolean>} A promise when the user succesfully joins this room
-     * @memberof Room#
+     * Joins this chatroom.
      */
     public join(): Promise<boolean> {
         this.leaving = false;
@@ -163,31 +232,40 @@ class Room extends EventEmitter {
     }
 
     /**
-     * @summary Leave a chat room
-     * @returns {Promise<boolean>} A promise when the user succesfully leaves this room
-     * @memberof Room#
+     * Leaves this chatroom and closes its WebSocket connection.
      */
     public leave(): Promise<boolean> {
         this.leaving = true;
-        this.#socket?.close();
+        this.disconnectSocket();
         return this.#client.leaveRoom(this);
     }
 
     /**
-     * Connects to the chatroom websocket, and watches
-     * for new events
-     *
-     * @returns {Promise<Room>} A promise that completes when the webscocket connection is successfull.
-     * @memberof Room
+     * Connects to the chatroom WebSocket and watches for new events.
+     * Idempotent: returns `this` immediately if already watching.
      */
     public async watch(): Promise<Room> {
-        this.#socket = await this.#client.watch(this);
-        return this;
+        if (this.isWatching) {
+            return this;
+        }
+
+        if (this.#watchPromise) {
+            return this.#watchPromise;
+        }
+
+        this.leaving = false;
+        this.#watchPromise = (async () => {
+            await this.#client.watch(this);
+            return this;
+        })().finally(() => {
+            this.#watchPromise = undefined;
+        });
+
+        return this.#watchPromise;
     }
 
     /**
-     * @summary deletes a given message
-     * @param message {@link Message} or ID to delete
+     * Deletes a given message.
      */
     public async delete(
         message: number | Message
@@ -196,37 +274,20 @@ class Room extends EventEmitter {
     }
 
     /**
-     * @summary returns a list of users currently in the room
+     * Returns a list of users currently in the room.
      */
     public async listUsers(): Promise<User[]> {
         return this.#client.listUsers(this);
     }
 
     /**
-     * @summary Sends a message to this room
-     * @param message The message to send
-     * @throws {InvalidArgumentError} If `content` > 500 character, empty, or isn't a string.
-     * @returns {Promise<Message>} A promise with the message that was sent
-     * @memberof Room#
+     * Sends a message to this room.
+     *
+     * @throws {InvalidArgumentError} If message is empty/whitespace, non-string, or single-line > 500 chars.
      */
     public async sendMessage(message: string): Promise<Message> {
-        if (typeof message !== "string") {
-            throw new InvalidArgumentError("Message should be a string.");
-        }
-        if (message.length > 500) {
-            throw new InvalidArgumentError(
-                "Unable to send message because it was longer than 500 characters."
-            );
-        }
-        if (message.length === 0) {
-            throw new InvalidArgumentError(
-                "Unable to send message because it was empty."
-            );
-        }
-
-        const [, msg] = await this.#client.send(message, this);
-
-        return msg;
+        Room.validateMessage(message);
+        return this.#client.send(message, this);
     }
 }
 

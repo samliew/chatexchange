@@ -3,13 +3,8 @@
     "out": "docs",
     "readme": "readme.md",
     "entryPoints": [
-        "src",
-        "src/Room.ts",
-        "src/Browser.ts",
-        "src/Message.ts",
-        "src/User.ts"
+        "src/index.ts"
     ],
-    "entryPointStrategy": "Expand",
     "excludeExternals": true,
     "cleanOutputDir": true,
     "treatWarningsAsErrors": true,

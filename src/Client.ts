@@ -1,9 +1,21 @@
 import { validate } from "email-validator";
-import Browser, { DeleteMessageStatus, IRoomSave, type IProfileData, type ITranscriptData } from "./Browser";
+import type { SerializedCookieJar } from "tough-cookie";
+import type WebSocket from "ws";
+import Browser, {
+    DeleteMessageStatus,
+    type IProfileData,
+    type IRoomSave,
+    type ITranscriptData,
+} from "./Browser";
 import ChatExchangeError from "./Exceptions/ChatExchangeError";
 import InvalidArgumentError from "./Exceptions/InvalidArgumentError";
 import Message from "./Message";
 import Room from "./Room";
+import {
+    resolveClientOptions,
+    type ClientOptions,
+    type ResolvedClientOptions,
+} from "./types";
 import User from "./User";
 import { delay } from "./utils";
 import WebsocketEvent, { type ChatEvent } from "./WebsocketEvent";
@@ -20,52 +32,55 @@ export const AllowedHosts: Host[] = [
 ];
 
 /**
- * @summary checks if a given host is an allowed {@link Host}
- * @param host host string to check
+ * Checks if a given host string is an allowed Stack Exchange chat {@link Host}.
  */
 export const isAllowedHost = (host?: string): host is Host => {
     return AllowedHosts.some((h) => h === host);
 };
 
+interface RoomFramePayload {
+    e?: ChatEvent[];
+    t?: number;
+}
+
 /**
  * Represents the main chatexchange Client class.
- * @class
  */
 export class Client {
+    public readonly options: ResolvedClientOptions;
 
     #browser: Browser;
     #rooms = new Map<number, Room>();
+    #joinedRooms = new Set<number>();
     #users = new Map<number, User>();
 
     /**
      * Creates an instance of Client.
      *
-     * @param {string} host The host to connect to (stackexchange.com, meta.stackexchange.com, or stackoverflow.com)
+     * @param host The host to connect to (`stackexchange.com`, `meta.stackexchange.com`, or `stackoverflow.com`)
+     * @param options Optional client configuration (timeouts, WebSocket resilience, cache bounds, custom fetch)
      * @throws {InvalidArgumentError} If the host is invalid
-     * @constructor
      */
-    constructor(public readonly host: Host) {
+    constructor(public readonly host: Host, options: ClientOptions = {}) {
         if (!AllowedHosts.includes(host)) {
             throw new InvalidArgumentError(
                 `Invalid host. Must be one of ${AllowedHosts.join(", ")}`
             );
         }
 
+        this.options = resolveClientOptions(options);
         this.#browser = new Browser(this);
     }
 
     /**
-     * @summary swaps out the internal {@link Browser} instance
-     * @param browser instance of {@link Browser} to swap with
+     * Swaps out the internal {@link Browser} instance.
      */
     public set browser(browser: Browser) {
         this.#browser = browser;
     }
 
     /**
-     * @summary Returns the chat host URL
-     * @returns {string}
-     * @memberof Client#
+     * Returns the chat host root URL.
      */
     public get root(): string {
         const { host } = this;
@@ -73,44 +88,46 @@ export class Client {
     }
 
     /**
-     * @summary gets user chat fkey
-     * @returns {Promise<string>}
-     * @memberof Client#
+     * Gets the current user's chat fkey.
      */
     public get fkey(): Promise<string> {
         return this.#browser.chatFKey;
     }
 
     /**
-     * @summary gets user login status
+     * Gets user login status.
      */
     public get loggedIn(): boolean {
         return this.#browser.loggedIn;
     }
 
     /**
-     * Fetches the current logged-in user's profile
+     * Fetches the current logged-in user.
      *
-     * @returns {Promise<User>} The user object
      * @throws {ChatExchangeError} If no user is currently logged in
-     * @memberof Client#
      */
     public async getMe(): Promise<User> {
         if (!this.loggedIn) {
             throw new ChatExchangeError("Cannot get user, not logged in.");
         }
 
-        return new User(this, await this.#browser.userId);
+        const [id, name] = await Promise.all([
+            this.#browser.userId,
+            this.#browser.userName,
+        ]);
+
+        return this.getUser(id, name ? { name } : undefined);
     }
 
     public getMessage(id: number): Message {
-        // eslint-disable-line class-methods-use-this
-        // Add caching in the future?
         return new Message(this, id);
     }
 
-    public getRooms(): Map<number, Room> {
-        return this.#rooms;
+    /**
+     * Returns a shallow read-only snapshot of tracked rooms.
+     */
+    public getRooms(): ReadonlyMap<number, Room> {
+        return new Map(this.#rooms);
     }
 
     public getRoomsAsArray(): Room[] {
@@ -118,48 +135,42 @@ export class Client {
     }
 
     /**
-     * @summary gets the chat profile of a given {@link User}
-     * @param user user or user ID to get the chat profile of
+     * Gets the chat profile of a given {@link User}.
      */
     public getProfile(user: number | User): Promise<IProfileData> {
-        const browser = this.#browser;
-        return browser.getProfile(user);
+        return this.#browser.getProfile(user);
     }
 
     /**
-     * @summary attempts to update a {@link Room}
-     * @param config {@link Room} configuration options
+     * Attempts to create a new {@link Room}.
      */
     public async createRoom(config: Omit<IRoomSave, "host">): Promise<Room> {
         const { host } = this;
-        const browser = this.#browser;
-        const roomId = await browser.createRoom({ ...config, host });
-        return new Room(this, roomId);
+        const roomId = await this.#browser.createRoom({ ...config, host });
+        return this.getRoom(roomId);
     }
-    
+
     /**
-     * @summary attempts to update a {@link Room}
-     * @param room {@link Room} or {@link Room.id} to update
-     * @param config {@link Room} configuration options
+     * Attempts to update an existing {@link Room}.
      */
     public async updateRoom(
         room: number | Room,
-        config: Omit<IRoomSave, "host">,
+        config: Omit<IRoomSave, "host">
     ): Promise<Room> {
         const { host } = this;
         const roomId = typeof room === "number" ? room : room.id;
-        const broswer = this.#browser;
-        const newRoomId = await broswer.updateRoom(roomId, { ...config, host });
-        return new Room(this, newRoomId);
+        const updatedRoomId = await this.#browser.updateRoom(roomId, {
+            ...config,
+            host,
+        });
+        return this.getRoom(updatedRoomId);
     }
 
     /**
-     * @summary gets a {@link Room} instance from the client
-     * @param room {@link Room} or {@link Room.id} to get
+     * Gets or registers a {@link Room} instance on the client.
      */
     public getRoom(room: number | Room): Room {
         const rooms = this.#rooms;
-
         const isId = typeof room === "number";
         const roomId = isId ? room : room.id;
 
@@ -174,145 +185,194 @@ export class Client {
     }
 
     /**
-     * @summary gets a given chat message transcript info
-     * @param message message or message ID to get the transcript for
+     * Gets transcript metadata for a given chat message.
      */
     public getTranscript(message: number | Message): Promise<ITranscriptData> {
-        const browser = this.#browser;
-        return browser.getTranscript(message);
+        return this.#browser.getTranscript(message);
     }
 
+    /**
+     * Gets or caches a {@link User} instance with LRU eviction.
+     */
     public getUser(
         id: number,
-        existingData?: Omit<Partial<IProfileData>, "id"> | undefined
+        existingData?: Omit<Partial<IProfileData>, "id">
     ): User {
-        let user = this.#users.get(id);
-        if (user) {
-            return user;
+        const cached = this.#users.get(id);
+        if (cached) {
+            // Refresh LRU order
+            this.#users.delete(id);
+            this.#users.set(id, cached);
+            if (existingData) {
+                cached.mergeProfileData(existingData);
+            }
+            return cached;
         }
 
-        user = new User(this, id, existingData);
-
+        const user = new User(this, id, existingData);
         this.#users.set(id, user);
+
+        const maxUsers = this.options.maxCachedUsers;
+        if (Number.isFinite(maxUsers) && maxUsers >= 0) {
+            while (this.#users.size > maxUsers) {
+                const oldestKey = this.#users.keys().next().value;
+                if (oldestKey === undefined) {
+                    break;
+                }
+                this.#users.delete(oldestKey);
+            }
+        }
 
         return user;
     }
 
     /**
-     * @summary lists users in a given {@link room}
-     * @param room room or room ID to list current users from
+     * Lists users currently in a given room.
      */
     public async listUsers(room: number | Room): Promise<User[]> {
         return this.#browser.listUsers(room);
     }
 
     /**
-     * Attempts to login to the stackexchange network
-     * with the provided username and password
+     * Attempts to log in to the Stack Exchange network with email and password.
      *
-     * @param {string} email Email
-     * @param {string} password Password
-     * @returns {Promise<string>} Request Cookie Jar (Optionally to save to `loginCookie`)
-     * @memberof Client#
+     * @returns Serialized cookie jar string suitable for {@link Client.loginCookie}
      */
     public async login(email: string, password: string): Promise<string> {
-        if (!password) {
+        if (!email || !password) {
             throw new InvalidArgumentError("Email and password are required.");
         }
 
-        if (!validate(email)) throw new InvalidArgumentError("Invalid email");
+        if (!validate(email)) {
+            throw new InvalidArgumentError("Invalid email");
+        }
 
         return this.#browser.login(email, password);
     }
 
     /**
-     * @summary attempts to logout from the Stack Exchange network
-     * @returns {Promise<boolean>} status of the logout
-     * @memberof Client#
+     * Attempts to log out from the Stack Exchange network and closes active room sockets.
      */
     public async logout(): Promise<boolean> {
         const browser = this.#browser;
 
-        return !browser.loggedIn || browser.logout();
-    }
-
-    /**
-     * Attempts to login to stack exchange, using the provided
-     * cookie jar string, which was retrieved from the `login`
-     * method.
-     *
-     * @param {string} cookieString A cookie jar string
-     * @returns {Promise<void>} A promise representing when login is complete
-     * @memberof Client#
-     */
-    public async loginCookie(cookieString: string): Promise<void> {
-        if (typeof cookieString !== "string" || cookieString === "") {
-            throw new InvalidArgumentError("cookieString is required.");
+        if (!browser.loggedIn) {
+            return true;
         }
 
-        return this.#browser.loginCookie(cookieString);
-    }
+        for (const room of this.#rooms.values()) {
+            room.leaving = true;
+            room.disconnectSocket();
+        }
 
-    /**
-     * @summary Joins a given room
-     * @param room The room or ID to join
-     * @returns {Promise<boolean>}
-     * @memberof Client#
-     */
-    public async joinRoom(room: number | Room): Promise<boolean> {
-        return this.#browser.joinRoom(this.getRoom(room));
-    }
+        const status = await browser.logout();
+        if (status) {
+            this.#rooms.clear();
+            this.#joinedRooms.clear();
+            this.#users.clear();
+        }
 
-    /**
-     * @summary Leaves a given room
-     * @param room The {@link Room} or ID to leave
-     * @returns {Promise<boolean>}
-     */
-    public async leaveRoom(room: number | Room): Promise<boolean> {
-        const roomToLeave = this.getRoom(room);
-        const status = await this.#browser.leaveRoom(roomToLeave);
-        if (status) this.#rooms.delete(roomToLeave.id);
         return status;
     }
 
     /**
-     * @summary Leaves all rooms (on same chat server)
-     * @returns {Promise<boolean>}
-     * @memberof Client#
+     * Attempts to log in to Stack Exchange using a serialized cookie jar.
      */
-    public leaveAll(): Promise<boolean> {
-        return this.#browser.leaveAllRooms();
+    public async loginCookie(
+        cookie: string | SerializedCookieJar
+    ): Promise<void> {
+        const isValidString = typeof cookie === "string" && cookie.trim() !== "";
+        const isValidObject =
+            typeof cookie === "object" && cookie !== null && !Array.isArray(cookie);
+
+        if (!isValidString && !isValidObject) {
+            throw new InvalidArgumentError("cookieString is required.");
+        }
+
+        return this.#browser.loginCookie(cookie);
     }
 
     /**
-     * Broadcasts a message to all joined rooms
-     * @param message message to broadcast
+     * Joins a given room and marks it as joined for {@link Client.broadcast}.
+     */
+    public async joinRoom(room: number | Room): Promise<boolean> {
+        const targetRoom = this.getRoom(room);
+        targetRoom.leaving = false;
+        const joined = await this.#browser.joinRoom(targetRoom);
+        if (joined) {
+            this.#joinedRooms.add(targetRoom.id);
+        }
+        return joined;
+    }
+
+    /**
+     * Leaves a given room, closing its WebSocket and removing it from tracked rooms on success.
+     */
+    public async leaveRoom(room: number | Room): Promise<boolean> {
+        const roomId = typeof room === "number" ? room : room.id;
+        const trackedRoom = this.#rooms.get(roomId);
+
+        if (trackedRoom) {
+            trackedRoom.leaving = true;
+            trackedRoom.disconnectSocket();
+        }
+
+        const status = await this.#browser.leaveRoom(trackedRoom ?? roomId);
+        if (status) {
+            this.#rooms.delete(roomId);
+            this.#joinedRooms.delete(roomId);
+        }
+        return status;
+    }
+
+    /**
+     * Leaves all rooms on the current chat server and disconnects all tracked sockets.
+     */
+    public async leaveAll(): Promise<boolean> {
+        for (const room of this.#rooms.values()) {
+            room.leaving = true;
+            room.disconnectSocket();
+        }
+
+        const status = await this.#browser.leaveAllRooms();
+        if (status) {
+            this.#rooms.clear();
+            this.#joinedRooms.clear();
+        }
+        return status;
+    }
+
+    /**
+     * Broadcasts a message to all explicitly joined rooms, respecting Stack Exchange's
+     * burst/throttle cadence without adding a trailing delay after the final room.
      */
     public async broadcast(message: string): Promise<Map<number, boolean>> {
-        const rooms = this.#rooms;
+        Room.validateMessage(message);
 
+        const joinedIds = [...this.#joinedRooms];
         const statusMap: Map<number, boolean> = new Map();
 
-        let throttled = false;
-        for (const [roomId, room] of rooms) {
+        let sentCount = 0;
+        for (let idx = 0; idx < joinedIds.length; idx++) {
+            const roomId = joinedIds[idx];
+            const room = this.#rooms.get(roomId);
+            if (!room) {
+                continue;
+            }
+
             try {
                 await room.sendMessage(message);
-
                 statusMap.set(roomId, true);
+                sentCount++;
 
-                // second message can be sent immediately
+                const isLast = idx === joinedIds.length - 1;
+                // First two messages can burst; wait between subsequent sends
                 // https://meta.stackexchange.com/a/167749/786798
-                if (throttled) {
-                    // respect the stated delay between messages
-                    // https://meta.stackexchange.com/a/164900/786798
-                    await delay(1e3 + 4);
-
-                    throttled = false;
-                    continue;
+                // https://meta.stackexchange.com/a/164900/786798
+                if (!isLast && sentCount >= 2) {
+                    await delay(1_500);
                 }
-
-                throttled = true;
-            } catch (error) {
+            } catch {
                 statusMap.set(roomId, false);
             }
         }
@@ -321,74 +381,220 @@ export class Client {
     }
 
     /**
-     * @summary deletes a given message
-     * @param message {@link Message} or ID to delete
+     * Deletes a given message.
      */
-    public async delete(message: number | Message): Promise<DeleteMessageStatus> {
-        const browser = this.#browser;
-
+    public async delete(
+        message: number | Message
+    ): Promise<DeleteMessageStatus> {
         const messageId = typeof message === "number" ? message : message.id;
+        if (!messageId) {
+            return DeleteMessageStatus.UNKNOWN;
+        }
 
-        if (!messageId) return DeleteMessageStatus.UNKNOWN;
-
-        return browser.deleteMessage(messageId);
+        return this.#browser.deleteMessage(messageId);
     }
 
     /**
-     * @summary sends a message to a given room
-     * @param message message to send
-     * @param room room or room ID to send to
+     * Validates and sends a message to a given room.
      */
-    public async send(message: string, room: number | Room): Promise<[boolean, Message]> {
-        const browser = this.#browser;
-
+    public async send(message: string, room: number | Room): Promise<Message> {
+        Room.validateMessage(message);
         const roomId = typeof room === "number" ? room : room.id;
-
-        const msg = await browser.sendMessage(roomId, message);
-        return [true, msg];
+        return this.#browser.sendMessage(roomId, message);
     }
 
     /**
-     * @summary watches a given {@link Room} for new events
-     * @param room room or room ID to watch
+     * Watches a given {@link Room} for WebSocket events with heartbeat monitoring,
+     * safe JSON parsing, error forwarding, and exponential backoff reconnection.
      */
-    public async watch(room: number | Room) {
-        const browser = this.#browser;
-
+    public async watch(room: number | Room): Promise<WebSocket> {
         const watched = typeof room === "number" ? this.getRoom(room) : room;
+        watched.leaving = false;
 
-        const ws = await browser.watchRoom(watched);
+        return this.#connectRoomSocket(watched, 0);
+    }
 
-        ws.on("message", (rawMsg) => {
-            const json = JSON.parse(rawMsg.toString());
-            if (typeof json[`r${watched.id}`]?.e === "undefined") {
+    async #connectRoomSocket(
+        watched: Room,
+        reconnectAttempt: number
+    ): Promise<WebSocket> {
+        const ws = await this.#browser.watchRoom(watched);
+
+        let heartbeatInterval: NodeJS.Timeout | undefined;
+        let heartbeatTimeout: NodeJS.Timeout | undefined;
+        let reconnectTimer: NodeJS.Timeout | undefined;
+        let tornDown = false;
+
+        const clearTimers = () => {
+            if (heartbeatInterval) {
+                clearInterval(heartbeatInterval);
+                heartbeatInterval = undefined;
+            }
+            if (heartbeatTimeout) {
+                clearTimeout(heartbeatTimeout);
+                heartbeatTimeout = undefined;
+            }
+            if (reconnectTimer) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = undefined;
+            }
+        };
+
+        const emitRoomError = (err: unknown) => {
+            if (watched.listenerCount("error") > 0) {
+                watched.emit("error", err);
+            }
+        };
+
+        const teardown = () => {
+            if (tornDown) {
+                return;
+            }
+            tornDown = true;
+            clearTimers();
+            ws.removeListener("message", onMessage);
+            ws.removeListener("error", onError);
+            ws.removeListener("pong", onPong);
+            // Keep close listener only long enough to emit "close" if leaving
+            if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+                ws.close();
+            }
+        };
+
+        const onPong = () => {
+            if (heartbeatTimeout) {
+                clearTimeout(heartbeatTimeout);
+                heartbeatTimeout = undefined;
+            }
+        };
+
+        const { wsHeartbeatIntervalMs, wsHeartbeatTimeoutMs } = this.options;
+        if (wsHeartbeatIntervalMs > 0 && Number.isFinite(wsHeartbeatIntervalMs)) {
+            ws.on("pong", onPong);
+            heartbeatInterval = setInterval(() => {
+                if (ws.readyState !== ws.OPEN) {
+                    return;
+                }
+                ws.ping();
+                if (
+                    wsHeartbeatTimeoutMs > 0 &&
+                    Number.isFinite(wsHeartbeatTimeoutMs)
+                ) {
+                    if (heartbeatTimeout) {
+                        clearTimeout(heartbeatTimeout);
+                    }
+                    heartbeatTimeout = setTimeout(() => {
+                        ws.terminate();
+                    }, wsHeartbeatTimeoutMs);
+                    heartbeatTimeout.unref?.();
+                }
+            }, wsHeartbeatIntervalMs);
+            heartbeatInterval.unref?.();
+        }
+
+        const onMessage = (rawMsg: WebSocket.RawData) => {
+            let json: Record<string, RoomFramePayload | undefined>;
+            try {
+                json = JSON.parse(rawMsg.toString());
+            } catch (err) {
+                emitRoomError(
+                    new ChatExchangeError(
+                        `Failed to parse WebSocket message for room ${watched.id}.`,
+                        { cause: err }
+                    )
+                );
                 return;
             }
 
-            const events: ChatEvent[] = json[`r${watched.id}`].e;
+            const roomPayload = json[`r${watched.id}`];
+            if (!roomPayload) {
+                return;
+            }
 
-            for (const event of events) {
+            if (typeof roomPayload.t === "number") {
+                this.#browser.updateRoomTime(watched.id, roomPayload.t);
+            }
+
+            if (!Array.isArray(roomPayload.e)) {
+                return;
+            }
+
+            for (const event of roomPayload.e) {
                 const msg = new WebsocketEvent(this, event);
 
-                const skipRules = [
-                    watched.isIgnored(msg.eventType),
-                    msg.userId && watched.isBlocked(msg.userId),
-                ];
+                const isIgnored = watched.isIgnored(msg.eventType);
+                const isBlocked =
+                    typeof msg.userId === "number" &&
+                    watched.isBlocked(msg.userId);
 
-                if (skipRules.some(Boolean)) continue;
+                if (isIgnored || isBlocked) {
+                    continue;
+                }
 
                 watched.emit("message", msg);
             }
-        });
+        };
 
-        ws.on("close", () => {
+        const onError = (err: Error) => {
+            emitRoomError(err);
+        };
+
+        const scheduleReconnect = (attempt: number) => {
+            if (watched.leaving) {
+                return;
+            }
+
+            const { wsReconnectBaseDelayMs, wsReconnectMaxDelayMs } =
+                this.options;
+            const exponential = Math.min(
+                wsReconnectBaseDelayMs * Math.pow(2, attempt),
+                wsReconnectMaxDelayMs
+            );
+            // Apply +-20% jitter to avoid thundering herds
+            const jitterFactor = 0.8 + Math.random() * 0.4;
+            const waitMs = Math.max(0, Math.round(exponential * jitterFactor));
+
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = undefined;
+                if (watched.leaving) {
+                    return;
+                }
+
+                this.#connectRoomSocket(watched, attempt + 1).catch((err) => {
+                    emitRoomError(err);
+                    scheduleReconnect(attempt + 1);
+                });
+            }, waitMs);
+            reconnectTimer.unref?.();
+        };
+
+        const openedAt = Date.now();
+
+        const onClose = () => {
+            clearTimers();
+            ws.removeAllListeners();
+
             if (watched.leaving) {
                 watched.emit("close");
-            } else {
-                ws.removeAllListeners();
-                watched.watch();
+                return;
             }
-        });
+
+            const stableDurationMs = Math.max(
+                5_000,
+                this.options.wsReconnectBaseDelayMs
+            );
+            const nextAttempt =
+                Date.now() - openedAt >= stableDurationMs
+                    ? 0
+                    : reconnectAttempt;
+            scheduleReconnect(nextAttempt);
+        };
+
+        ws.on("message", onMessage);
+        ws.on("error", onError);
+        ws.once("close", onClose);
+
+        watched.attachSocket(ws, teardown);
 
         return ws;
     }

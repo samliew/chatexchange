@@ -1,87 +1,156 @@
 import ChatExchangeError from "../../src/Exceptions/ChatExchangeError";
-import { arrayToKvp, delay, lazy, parseAgoString } from "../../src/utils";
+import {
+    arrayToKvp,
+    decodeHtmlToText,
+    delay,
+    lazy,
+    parseAgoString,
+    parseThrottleDelay,
+} from "../../src/utils";
 
-describe("Utilities", () => {
-    describe("Lazy", () => {
-        test("Should throw and error when setter fails to set", async () => {
-            expect.assertions(1);
+describe("utils", () => {
+    describe("lazy", () => {
+        test("returns cached value immediately without calling updater", async () => {
+            const getter = jest.fn(() => "cached");
+            const updater = jest.fn(async () => {});
 
-            const getter = jest.fn(() => {});
-            const setter = jest.fn(() => Promise.resolve());
+            const result = await lazy(getter, updater);
 
-            try {
-                await lazy(getter, setter);
-                fail();
-            } catch (e) {
-                expect(e).toBeInstanceOf(ChatExchangeError);
-            }
+            expect(result).toBe("cached");
+            expect(getter).toHaveBeenCalledTimes(1);
+            expect(updater).not.toHaveBeenCalled();
         });
 
-        test("Should return the object if it's already set", async () => {
-            expect.assertions(1);
+        test("calls updater when undefined and returns newly populated value", async () => {
+            let value: string | undefined;
+            const getter = jest.fn(() => value);
+            const updater = jest.fn(async () => {
+                value = "populated";
+            });
 
-            const getter = jest.fn(() => "test");
+            const result = await lazy(getter, updater);
 
-            const result = await lazy(getter, () => Promise.resolve());
-
-            expect(result).toStrictEqual("test");
+            expect(result).toBe("populated");
+            expect(getter).toHaveBeenCalledTimes(2);
+            expect(updater).toHaveBeenCalledTimes(1);
         });
 
-        test("Should return the object set by the setter", async () => {
-            expect.assertions(3);
+        test("throws ChatExchangeError when updater fails to populate value", async () => {
+            const getter = jest.fn(() => undefined);
+            const updater = jest.fn(async () => {});
 
-            const getter = jest
-                .fn()
-                .mockImplementationOnce(() => {})
-                .mockImplementationOnce(() => "test");
-
-            const setter = jest.fn(() => Promise.resolve());
-
-            const result = await lazy(getter, setter);
-
-            expect(result).toStrictEqual("test");
-            expect(getter).toBeCalledTimes(2);
-            expect(setter).toBeCalledTimes(1);
+            await expect(lazy(getter, updater)).rejects.toThrow(
+                ChatExchangeError
+            );
         });
-    });
 
-    describe("Delay", () => {
-        test("Should delay for at least 40ms", async () => {
-            expect.assertions(1);
+        test("returns undefined when allowUndefined is true and field remains unset", async () => {
+            const getter = jest.fn(() => undefined);
+            const updater = jest.fn(async () => {});
 
-            const start = new Date().getTime();
+            const result = await lazy(getter, updater, { allowUndefined: true });
 
-            await delay(50);
-
-            const end = new Date().getTime();
-
-            expect(end - start).toBeGreaterThan(40);
+            expect(result).toBeUndefined();
+            expect(updater).toHaveBeenCalledTimes(1);
         });
     });
 
-    describe("Parse Ago String", () => {
-        test("Should parse things correctly", () => {
-            expect.assertions(4);
-
-            expect(parseAgoString("2d")).toStrictEqual(60 * 60 * 24 * 2);
-            expect(parseAgoString("5s")).toStrictEqual(5);
-            expect(parseAgoString("n/a")).toStrictEqual(-1);
-            expect(parseAgoString("just now")).toStrictEqual(0);
+    describe("delay", () => {
+        afterEach(() => {
+            jest.useRealTimers();
         });
 
-        test("Should throw an error if invalid parse string", () => {
-            expect.assertions(1);
+        test("resolves after the specified duration using fake timers", async () => {
+            jest.useFakeTimers();
 
-            expect(() => parseAgoString("5e")).toThrowError(ChatExchangeError);
+            let resolved = false;
+            const promise = delay(250).then(() => {
+                resolved = true;
+            });
+
+            jest.advanceTimersByTime(249);
+            await Promise.resolve();
+            expect(resolved).toBe(false);
+
+            jest.advanceTimersByTime(1);
+            await promise;
+            expect(resolved).toBe(true);
         });
     });
 
-    describe("ArrayToKvp", () => {
-        test("Should convert successfully", () => {
+    describe("parseAgoString", () => {
+        test.each([
+            ["5s ago", 5],
+            ["5s", 5],
+            ["2m ago", 120],
+            ["3h ago", 10_800],
+            ["2d ago", 172_800],
+            ["1y ago", 31_536_000],
+            ["just now", 0],
+            ["Just Now", 0],
+            ["  n/a  ", -1],
+            ["N/A", -1],
+        ])("parses %p to %i seconds", (input, expected) => {
+            expect(parseAgoString(input)).toBe(expected);
+        });
+
+        test.each([
+            "5e",
+            "abcs",
+            "s",
+            "",
+            "toString",
+            "constructor",
+            "__proto__",
+            "2020-05-01",
+        ])("throws ChatExchangeError on invalid input %p", (invalid) => {
+            expect(() => parseAgoString(invalid)).toThrow(ChatExchangeError);
+        });
+    });
+
+    describe("arrayToKvp", () => {
+        test("converts alternating elements into key-value pairs", () => {
             expect(arrayToKvp(["foo", "bar", "meow", "rawr"])).toEqual({
                 foo: "bar",
                 meow: "rawr",
             });
+        });
+
+        test("ignores trailing unpaired key on odd-length arrays", () => {
+            expect(arrayToKvp(["a", "1", "dangling"])).toEqual({ a: "1" });
+        });
+
+        test("uses a null-prototype object safe from prototype key collisions", () => {
+            const result = arrayToKvp(["__proto__", "polluted", "toString", "ok"]);
+            expect(Object.getPrototypeOf(result)).toBeNull();
+            expect(result.toString).toBe("ok");
+            expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+        });
+    });
+
+    describe("parseThrottleDelay", () => {
+        test("parses Stack Exchange throttle messages into milliseconds", () => {
+            expect(
+                parseThrottleDelay("You can perform this action again in 3 seconds.")
+            ).toBe(3_000);
+            expect(
+                parseThrottleDelay("You can perform this action again in 1 second.")
+            ).toBe(1_000);
+        });
+
+        test("returns undefined for non-throttle responses", () => {
+            expect(parseThrottleDelay("Conflict")).toBeUndefined();
+            expect(parseThrottleDelay("")).toBeUndefined();
+        });
+    });
+
+    describe("decodeHtmlToText", () => {
+        test("decodes HTML entities and strips tags cleanly", () => {
+            expect(
+                decodeHtmlToText(
+                    "  @User <code>I&#39;m &amp; ready</code> &lt;ok&gt;  "
+                )
+            ).toBe("@User I'm & ready <ok>");
         });
     });
 });
