@@ -2,7 +2,7 @@
 
 [![Build](https://github.com/samliew/chatexchange/actions/workflows/nodejs.yml/badge.svg)](https://github.com/samliew/chatexchange/actions/workflows/nodejs.yml)
 
-A Node.js (>=20) API for talking to Stack Exchange chat (largely based on [ChatExchange](https://github.com/Manishearth/ChatExchange) for Python).
+A Node.js (>=22) API for talking to Stack Exchange chat (largely based on [ChatExchange](https://github.com/Manishearth/ChatExchange) for Python).
 
 ## Installation
 
