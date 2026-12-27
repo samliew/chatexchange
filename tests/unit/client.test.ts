@@ -10,12 +10,22 @@ import WebsocketEvent, { ChatEventType } from "../../src/WebsocketEvent";
 import createRoomBody from "../fixtures/create_room_body.json";
 import chatEvent6 from "../fixtures/events/6.json";
 import updateRoomBody from "../fixtures/update_room_body.json";
+import { createDeferred } from "../helpers/deferred";
 import { createMockFetch } from "../helpers/mockFetch";
 import { FakeWebSocket } from "../helpers/mockWebSocket";
 
 describe("Client", () => {
     const createClient = (host: Host = "stackoverflow.com", options = {}) =>
         new Client(host, { fetch: createMockFetch().fetch, ...options });
+
+    const createClientWithBrowser = (
+        host: Host = "stackoverflow.com",
+        options = {}
+    ) => {
+        const client = createClient(host, options);
+        const browser = new Browser(client);
+        return { client, browser };
+    };
 
     afterEach(() => {
         jest.useRealTimers();
@@ -293,17 +303,89 @@ describe("Client", () => {
         });
 
         test("getMessage, getProfile, getTranscript, and listUsers delegate properly", async () => {
-            const client = createClient();
+            const { client, browser } = createClientWithBrowser();
             const msg = client.getMessage(29);
             expect(msg).toBeInstanceOf(Message);
             expect(msg.id).toBe(29);
 
+            const profileSpy = jest
+                .spyOn(browser, "getProfile")
+                .mockResolvedValue({
+                    id: 7,
+                    name: "Alice",
+                    about: "",
+                    isModerator: false,
+                    roomCount: 1,
+                    messageCount: 1,
+                    reputation: 100,
+                    lastSeen: 0,
+                    lastMessage: 0,
+                });
+            const transcriptSpy = jest
+                .spyOn(browser, "getTranscript")
+                .mockResolvedValue({
+                    id: 29,
+                    user: new User(client, 7),
+                    content: "hi",
+                    roomId: 10,
+                    roomName: "Room",
+                    edited: false,
+                });
             const listSpy = jest
-                .spyOn(Browser.prototype, "listUsers")
+                .spyOn(browser, "listUsers")
                 .mockResolvedValue([new User(client, 42)]);
+
+            expect((await client.getProfile(7)).name).toBe("Alice");
+            expect(profileSpy).toHaveBeenCalledWith(7);
+
+            expect((await client.getTranscript(29)).content).toBe("hi");
+            expect(transcriptSpy).toHaveBeenCalledWith(29);
+
             const users = await client.listUsers(10);
             expect(users).toHaveLength(1);
             expect(listSpy).toHaveBeenCalledWith(10);
+        });
+
+        test("logout preserves active room sockets when browser.logout returns false", async () => {
+            const { client, browser } = createClientWithBrowser();
+            browser.loggedIn = true;
+
+            const fakeWs = new FakeWebSocket();
+            fakeWs.simulateOpen();
+            jest.spyOn(browser, "joinRoom").mockResolvedValue(true);
+            jest.spyOn(browser, "watchRoom").mockResolvedValue(
+                fakeWs as unknown as WebSocket
+            );
+            jest.spyOn(browser, "logout").mockResolvedValue(false);
+
+            const room = client.getRoom(42);
+            await client.joinRoom(room);
+            await room.watch();
+
+            await expect(client.logout()).resolves.toBe(false);
+            expect(fakeWs.close).not.toHaveBeenCalled();
+            expect(room.leaving).toBe(false);
+            expect(client.getRooms().has(42)).toBe(true);
+
+            room.disconnectSocket();
+        });
+
+        test("leaveRoom disconnects socket on an untracked Room instance passed directly", async () => {
+            const { client, browser } = createClientWithBrowser();
+            jest.spyOn(browser, "leaveRoom").mockResolvedValue(true);
+
+            const untrackedRoom = new Room(client, 777);
+            const teardown = jest.fn();
+            const fakeWs = new FakeWebSocket();
+            fakeWs.simulateOpen();
+            untrackedRoom.attachSocket(
+                fakeWs as unknown as WebSocket,
+                teardown
+            );
+
+            await expect(client.leaveRoom(untrackedRoom)).resolves.toBe(true);
+            expect(teardown).toHaveBeenCalledTimes(1);
+            expect(untrackedRoom.leaving).toBe(true);
         });
 
         test("broadcast sends only to joined rooms, handles per-room errors, and skips trailing delay", async () => {
@@ -584,6 +666,80 @@ describe("Client", () => {
             await jest.advanceTimersByTimeAsync(5_000);
 
             expect(watchRoomSpy).toHaveBeenCalledTimes(1);
+        });
+
+        test("closes zombie socket immediately if room.leave() is called while watchRoom() is in flight", async () => {
+            const { client, browser } = createClientWithBrowser(
+                "stackexchange.com",
+                { wsHeartbeatIntervalMs: 0 }
+            );
+            const deferred = createDeferred<WebSocket>();
+            jest.spyOn(browser, "watchRoom").mockReturnValue(deferred.promise);
+            jest.spyOn(browser, "leaveRoom").mockResolvedValue(true);
+
+            const room = client.getRoom(42);
+            const watchPromise = client.watch(room);
+
+            // User leaves while watchRoom() is still pending
+            await room.leave();
+
+            const lateWs = new FakeWebSocket();
+            lateWs.simulateOpen();
+            deferred.resolve(lateWs as unknown as WebSocket);
+            await watchPromise;
+
+            expect(lateWs.close).toHaveBeenCalledTimes(1);
+            expect(room.isWatching).toBe(false);
+        });
+
+        test("calling client.watch(room) twice disconnects previous socket and avoids duplicate events", async () => {
+            const { client, browser } = createClientWithBrowser(
+                "stackexchange.com",
+                { wsHeartbeatIntervalMs: 0 }
+            );
+            const ws1 = new FakeWebSocket();
+            ws1.simulateOpen();
+            const ws2 = new FakeWebSocket();
+            ws2.simulateOpen();
+
+            jest.spyOn(browser, "watchRoom")
+                .mockResolvedValueOnce(ws1 as unknown as WebSocket)
+                .mockResolvedValueOnce(ws2 as unknown as WebSocket);
+
+            const room = client.getRoom(42);
+            const received: WebsocketEvent[] = [];
+            room.on("message", (evt: WebsocketEvent) => received.push(evt));
+
+            await client.watch(room);
+            await client.watch(room);
+
+            expect(ws1.close).toHaveBeenCalledTimes(1);
+
+            ws1.simulateMessage({ r42: { e: [chatEvent6] } });
+            ws2.simulateMessage({ r42: { e: [chatEvent6] } });
+
+            expect(received).toHaveLength(1);
+            room.disconnectSocket();
+        });
+
+        test("teardown safely absorbs nextTick error when closing a CONNECTING socket", async () => {
+            const { client, browser } = createClientWithBrowser(
+                "stackexchange.com",
+                { wsHeartbeatIntervalMs: 0 }
+            );
+            const connectingWs = new FakeWebSocket(); // readyState === CONNECTING
+            jest.spyOn(browser, "watchRoom").mockResolvedValue(
+                connectingWs as unknown as WebSocket
+            );
+
+            const room = client.getRoom(42);
+            await client.watch(room);
+
+            // Disconnecting a CONNECTING socket triggers nextTick "error" in ws
+            room.disconnectSocket();
+            await new Promise<void>((r) => process.nextTick(r));
+
+            expect(connectingWs.close).toHaveBeenCalledTimes(1);
         });
     });
 });

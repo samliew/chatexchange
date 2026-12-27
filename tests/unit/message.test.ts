@@ -5,6 +5,7 @@ import InvalidArgumentError from "../../src/Exceptions/InvalidArgumentError";
 import Message from "../../src/Message";
 import Room from "../../src/Room";
 import User from "../../src/User";
+import { createDeferred } from "../helpers/deferred";
 
 describe("Message", () => {
     const createClient = () => new Client("stackoverflow.com");
@@ -39,24 +40,23 @@ describe("Message", () => {
             parentMessageId: 42,
         };
 
+        const deferred = createDeferred<ITranscriptData>();
         const getTranscriptSpy = jest
             .spyOn(client, "getTranscript")
-            .mockImplementation(
-                () =>
-                    new Promise((resolve) =>
-                        setTimeout(() => resolve(transcript), 10)
-                    )
-            );
+            .mockReturnValue(deferred.promise);
 
         const msg = new Message(client, 29);
 
-        const [content, plain, parentId, roomId, user] = await Promise.all([
+        const pending = Promise.all([
             msg.content,
             msg.plainContent,
             msg.parentMessageId,
             msg.roomId,
             msg.user,
         ]);
+
+        deferred.resolve(transcript);
+        const [content, plain, parentId, roomId, user] = await pending;
 
         expect(content).toBe("Hello <code>code</code>");
         expect(plain).toBe("Hello code");

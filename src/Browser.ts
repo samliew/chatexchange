@@ -75,6 +75,8 @@ interface RequestOptions {
     type?: ContentType;
     /** Optional cookie jar override (used for atomic login verification) */
     cookieJar?: CookieJar;
+    /** Whether to follow allowlisted SE redirects manually while preserving cookies (default: false) */
+    followRedirects?: boolean;
 }
 
 interface HttpResponse<T> {
@@ -82,6 +84,37 @@ interface HttpResponse<T> {
     headers: Headers;
     body: T;
 }
+
+const MAX_REDIRECT_HOPS = 5;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+const isTrustedRedirectHost = (hostname: string): boolean => {
+    const lower = hostname.toLowerCase();
+    return (
+        lower === "stackexchange.com" ||
+        lower.endsWith(".stackexchange.com") ||
+        lower === "stackoverflow.com" ||
+        lower.endsWith(".stackoverflow.com") ||
+        lower === "stackauth.com" ||
+        lower.endsWith(".stackauth.com")
+    );
+};
+
+const assertPositiveInt = (value: number, label: string): number => {
+    if (!Number.isInteger(value) || value <= 0) {
+        throw new InvalidArgumentError(
+            `${label} must be a positive integer.`
+        );
+    }
+    return value;
+};
+
+const assertInt = (value: number, label: string): number => {
+    if (!Number.isInteger(value)) {
+        throw new InvalidArgumentError(`${label} must be an integer.`);
+    }
+    return value;
+};
 
 const parseFormattedNumber = (raw: string | undefined, fallback = 0): number => {
     if (!raw) {
@@ -222,6 +255,7 @@ export class Browser {
 
         const [, $] = await this.#get$("chats/join/favorite", {
             cookieJar: candidateJar,
+            followRedirects: true,
         });
 
         let fkey: string;
@@ -258,6 +292,7 @@ export class Browser {
             data: { email, fkey, password },
             type: "text",
             cookieJar: candidateJar,
+            followRedirects: true,
         });
 
         const acctCookie = await this.#findCookieInJar(candidateJar, "acct");
@@ -290,6 +325,7 @@ export class Browser {
         const res = await this.#post<string>(logoutUrl, {
             data: { fkey },
             type: "text",
+            followRedirects: false,
         });
 
         const isSuccess = res.statusCode === 200 || res.statusCode === 302;
@@ -309,17 +345,25 @@ export class Browser {
      * Attempts to create a {@link Room}.
      */
     public async createRoom(config: IRoomSave): Promise<number> {
-        const { tags = [], defaultAccess = "read-write" } = config;
+        const {
+            name,
+            description,
+            host,
+            tags = [],
+            defaultAccess = "read-write",
+        } = config;
 
         const res = await this.#postKeyed<string>("rooms/save", {
             data: {
-                ...config,
-                host: `chat.${config.host}`,
+                name,
+                description,
+                host: `chat.${host}`,
                 defaultAccess,
                 noDupeCheck: true,
                 tags: tags.join(" "),
             },
             type: "text",
+            followRedirects: false,
         });
 
         const location = res.headers.get("location");
@@ -344,22 +388,28 @@ export class Browser {
         roomId: number,
         config: IRoomSave
     ): Promise<number> {
-        if (!Number.isInteger(roomId) || roomId <= 0) {
-            throw new InvalidArgumentError("Room ID must be a positive integer.");
-        }
+        assertPositiveInt(roomId, "Room ID");
 
-        const { tags = [], defaultAccess = "read-write" } = config;
+        const {
+            name,
+            description,
+            host,
+            tags = [],
+            defaultAccess = "read-write",
+        } = config;
 
         const res = await this.#postKeyed<string>("rooms/save", {
             data: {
-                ...config,
                 roomId,
-                host: `chat.${config.host}`,
+                name,
+                description,
+                host: `chat.${host}`,
                 defaultAccess,
                 noDupeCheck: true,
                 tags: tags.join(" "),
             },
             type: "text",
+            followRedirects: false,
         });
 
         const location = res.headers.get("location");
@@ -374,7 +424,10 @@ export class Browser {
      * Joins a given room and records its initial event timestamp.
      */
     public async joinRoom(room: number | Room): Promise<boolean> {
-        const id = typeof room === "number" ? room : room.id;
+        const id = assertPositiveInt(
+            typeof room === "number" ? room : room.id,
+            "Room ID"
+        );
 
         const { body, statusCode } = await this.#postKeyed<ChatEventsResponse>(
             `chats/${id}/events`,
@@ -402,7 +455,10 @@ export class Browser {
      * Leaves a given room.
      */
     public async leaveRoom(room: number | Room): Promise<boolean> {
-        const id = typeof room === "number" ? room : room.id;
+        const id = assertPositiveInt(
+            typeof room === "number" ? room : room.id,
+            "Room ID"
+        );
 
         const { statusCode } = await this.#postKeyed<string>(
             `chats/leave/${id}`,
@@ -437,7 +493,10 @@ export class Browser {
      */
     public async listUsers(room: number | Room): Promise<User[]> {
         const { root } = this;
-        const roomid = typeof room === "number" ? room : room.id;
+        const roomid = assertPositiveInt(
+            typeof room === "number" ? room : room.id,
+            "Room ID"
+        );
 
         const [, $] = await this.#get$(`${root}rooms/info/${roomid}`, {
             params: {
@@ -452,6 +511,7 @@ export class Browser {
 
         $("#room-usercards .usercard").each((_, card) => {
             const userName = $(card).find(".user-header").attr("title") || "";
+            const hasModSuffix = /\s\u2666$/.test(userName);
             const name = userName.replace(/\s*\u2666$/, "").trim();
 
             const userLink =
@@ -470,7 +530,7 @@ export class Browser {
             const about = $(card).find(".user-message-info").attr("title") || "";
             const isModerator =
                 $(card).find(".user-header .moderator").length > 0 ||
-                userName.includes("\u2666");
+                hasModSuffix;
 
             users.push(
                 client.getUser(parsedId, { about, isModerator, name })
@@ -485,7 +545,10 @@ export class Browser {
      */
     public async watchRoom(room: number | Room): Promise<WebSocket> {
         const { root } = this;
-        const roomid = typeof room === "number" ? room : room.id;
+        const roomid = assertPositiveInt(
+            typeof room === "number" ? room : room.id,
+            "Room ID"
+        );
 
         const l = this.#times.get(roomid);
         if (!l) {
@@ -525,7 +588,10 @@ export class Browser {
      * Fetches and scrapes a given user's chat profile.
      */
     public async getProfile(user: number | User): Promise<IProfileData> {
-        const userId = typeof user === "number" ? user : user.id;
+        const userId = assertInt(
+            typeof user === "number" ? user : user.id,
+            "User ID"
+        );
 
         const [code, $] = await this.#get$(`users/${userId}`, {
             mutedStatusCodes: [404],
@@ -538,9 +604,11 @@ export class Browser {
         const name = $("h1").first().text().trim();
         const isModerator = $(".user-status").first().text().includes("\u2666");
 
-        const roomCount = parseFormattedNumber($(".user-room-count-xxl").text());
+        const roomCount = parseFormattedNumber(
+            $(".user-room-count-xxl").first().text()
+        );
         const messageCount = parseFormattedNumber(
-            $(".user-message-count-xxl").text()
+            $(".user-message-count-xxl").first().text()
         );
 
         const repElems = $(".reputation-score").first();
@@ -657,7 +725,7 @@ export class Browser {
         message: number | Message
     ): Promise<ITranscriptData> {
         const msgId = typeof message === "number" ? message : message.id;
-        if (!msgId || msgId <= 0) {
+        if (!msgId || !Number.isInteger(msgId) || msgId <= 0) {
             throw new ChatExchangeError(
                 "cannot get a transcript of an invalid message"
             );
@@ -757,6 +825,8 @@ export class Browser {
     public async deleteMessage(
         messageId: number
     ): Promise<DeleteMessageStatus> {
+        assertPositiveInt(messageId, "Message ID");
+
         const { body } = await this.#postKeyed<string>(
             `messages/${messageId}/delete`,
             { type: "text" }
@@ -781,6 +851,8 @@ export class Browser {
      * Sends a message to a room and returns the created {@link Message}.
      */
     public async sendMessage(roomId: number, text: string): Promise<Message> {
+        assertPositiveInt(roomId, "Room ID");
+
         const { body } = await this.#postKeyed<{ id?: number }>(
             `chats/${roomId}/messages/new`,
             { data: { text }, type: "json" }
@@ -842,6 +914,10 @@ export class Browser {
             if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
                 timer = setTimeout(() => {
                     cleanup();
+                    // ws.terminate() while CONNECTING invokes abortHandshake(),
+                    // which emits "error" on process.nextTick. Keep a no-op
+                    // listener attached so Node does not crash with unhandled error.
+                    ws.on("error", () => {});
                     ws.terminate();
                     reject(
                         new ChatExchangeError(
@@ -900,7 +976,9 @@ export class Browser {
     async #updateChatFKeyAndUser(): Promise<void> {
         if (!this.#authUpdatePromise) {
             this.#authUpdatePromise = (async () => {
-                const [, $] = await this.#get$("chats/join/favorite");
+                const [, $] = await this.#get$("chats/join/favorite", {
+                    followRedirects: true,
+                });
                 const fkey = this.#extractFKey($);
                 const user = this.#extractUser($);
                 this.#fkey = fkey;
@@ -938,64 +1016,114 @@ export class Browser {
             params,
             type = "text",
             cookieJar = this.#cookieJar,
+            followRedirects = false,
         } = config;
 
-        const targetUrl = this.#forceAbsoluteURL(url, params);
-        const upperMethod = method.toUpperCase();
+        const initialUrl = this.#forceAbsoluteURL(url, params);
+        const initialMethod = method.toUpperCase();
         const maxAttempts = this.#options.autoRetryOnThrottle
             ? this.#options.maxThrottleRetries + 1
             : 1;
 
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-            const headers: Record<string, string> = {
-                "User-Agent": this.#options.userAgent,
-            };
+            let currentUrl = initialUrl;
+            let currentMethod = initialMethod;
+            let currentData = data;
+            let response!: Response;
+            let rawBody = "";
 
-            const cookieHeader = await cookieJar.getCookieString(targetUrl);
-            if (cookieHeader) {
-                headers.Cookie = cookieHeader;
-            }
+            for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+                const headers: Record<string, string> = {
+                    "User-Agent": this.#options.userAgent,
+                };
 
-            const fetchInit: RequestInit = {
-                method: upperMethod,
-                headers,
-                redirect: "manual",
-            };
-
-            if (
-                this.#options.requestTimeoutMs > 0 &&
-                Number.isFinite(this.#options.requestTimeoutMs)
-            ) {
-                fetchInit.signal = AbortSignal.timeout(
-                    this.#options.requestTimeoutMs
-                );
-            }
-
-            if (upperMethod !== "GET" && upperMethod !== "HEAD" && data) {
-                const formBody = new URLSearchParams();
-                for (const [key, value] of Object.entries(data)) {
-                    if (value !== undefined) {
-                        formBody.append(key, String(value));
-                    }
+                const cookieHeader = await cookieJar.getCookieString(currentUrl);
+                if (cookieHeader) {
+                    headers.Cookie = cookieHeader;
                 }
-                headers["Content-Type"] = "application/x-www-form-urlencoded";
-                fetchInit.body = formBody.toString();
-            }
 
-            let response: Response;
-            try {
-                response = await this.#options.fetch(targetUrl, fetchInit);
-            } catch (err) {
-                throw new ChatExchangeError(
-                    `Network request failed for ${targetUrl}: ${err instanceof Error ? err.message : String(err)}`,
-                    { cause: err }
+                const fetchInit: RequestInit = {
+                    method: currentMethod,
+                    headers,
+                    redirect: "manual",
+                };
+
+                if (
+                    this.#options.requestTimeoutMs > 0 &&
+                    Number.isFinite(this.#options.requestTimeoutMs)
+                ) {
+                    fetchInit.signal = AbortSignal.timeout(
+                        this.#options.requestTimeoutMs
+                    );
+                }
+
+                if (
+                    currentMethod !== "GET" &&
+                    currentMethod !== "HEAD" &&
+                    currentData
+                ) {
+                    const formBody = new URLSearchParams();
+                    for (const [key, value] of Object.entries(currentData)) {
+                        if (value !== undefined) {
+                            formBody.append(key, String(value));
+                        }
+                    }
+                    headers["Content-Type"] =
+                        "application/x-www-form-urlencoded";
+                    fetchInit.body = formBody.toString();
+                }
+
+                try {
+                    response = await this.#options.fetch(currentUrl, fetchInit);
+                    rawBody = await response.text();
+                } catch (err) {
+                    throw new ChatExchangeError(
+                        `Network request failed for ${currentUrl}: ${err instanceof Error ? err.message : String(err)}`,
+                        { cause: err }
+                    );
+                }
+
+                await this.#storeResponseCookies(
+                    response.headers,
+                    currentUrl,
+                    cookieJar
                 );
-            }
 
-            await this.#storeResponseCookies(response.headers, targetUrl, cookieJar);
+                const location = response.headers.get("location");
+                if (
+                    followRedirects &&
+                    REDIRECT_STATUS_CODES.has(response.status) &&
+                    location
+                ) {
+                    if (hop === MAX_REDIRECT_HOPS) {
+                        throw new ChatExchangeError(
+                            `Exceeded maximum redirect hops (${MAX_REDIRECT_HOPS}) for ${initialUrl}.`
+                        );
+                    }
+
+                    const nextUrl = new URL(location, currentUrl);
+                    if (!isTrustedRedirectHost(nextUrl.hostname)) {
+                        throw new ChatExchangeError(
+                            `Refusing to follow redirect to untrusted host: ${nextUrl.hostname}`
+                        );
+                    }
+
+                    if (
+                        response.status === 301 ||
+                        response.status === 302 ||
+                        response.status === 303
+                    ) {
+                        currentMethod = "GET";
+                        currentData = undefined;
+                    }
+                    currentUrl = nextUrl.toString();
+                    continue;
+                }
+
+                break;
+            }
 
             const statusCode = response.status;
-            const rawBody = await response.text();
 
             if (statusCode === 409 && attempt < maxAttempts) {
                 const throttleDelayMs = parseThrottleDelay(rawBody);
@@ -1008,7 +1136,7 @@ export class Browser {
 
             if (statusCode >= 400 && !mutedStatusCodes.includes(statusCode)) {
                 throw new ChatExchangeError(
-                    `Remote server threw ${statusCode} error\nURL: ${targetUrl}`
+                    `Remote server threw ${statusCode} error\nURL: ${currentUrl}`
                 );
             }
 
@@ -1022,7 +1150,7 @@ export class Browser {
                     };
                 } catch (err) {
                     throw new ChatExchangeError(
-                        `Failed to parse JSON response from ${targetUrl}: ${err instanceof Error ? err.message : String(err)}`,
+                        `Failed to parse JSON response from ${currentUrl}: ${err instanceof Error ? err.message : String(err)}`,
                         { cause: err }
                     );
                 }
@@ -1036,7 +1164,7 @@ export class Browser {
         }
 
         /* istanbul ignore next -- unreachable loop exit */
-        throw new ChatExchangeError(`Request failed for ${targetUrl}`);
+        throw new ChatExchangeError(`Request failed for ${initialUrl}`);
     }
 
     async #storeResponseCookies(

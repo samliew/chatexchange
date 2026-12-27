@@ -78,10 +78,14 @@ class Room extends EventEmitter {
 
     /**
      * Attaches a managed WebSocket and its teardown callback (used internally by Client).
+     * Tears down any previously attached socket to prevent leaks.
      *
      * @internal
      */
     public attachSocket(socket: WebSocket, teardown: () => void): void {
+        if (this.#socketTeardown && this.#socket !== socket) {
+            this.#socketTeardown();
+        }
         this.#socket = socket;
         this.#socketTeardown = teardown;
     }
@@ -100,8 +104,21 @@ class Room extends EventEmitter {
         if (teardown) {
             teardown();
         } else if (socket) {
+            socket.on("error", () => {});
             socket.close();
         }
+    }
+
+    /**
+     * Clears all active user blocks and cancels their pending unblock timers.
+     */
+    public clearBlocks(): void {
+        for (const timer of this.#blocked.values()) {
+            if (timer) {
+                clearTimeout(timer);
+            }
+        }
+        this.#blocked.clear();
     }
 
     /**
@@ -232,11 +249,12 @@ class Room extends EventEmitter {
     }
 
     /**
-     * Leaves this chatroom and closes its WebSocket connection.
+     * Leaves this chatroom, closes its WebSocket connection, and clears block timers.
      */
     public leave(): Promise<boolean> {
         this.leaving = true;
         this.disconnectSocket();
+        this.clearBlocks();
         return this.#client.leaveRoom(this);
     }
 

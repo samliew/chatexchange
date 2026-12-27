@@ -8,6 +8,7 @@ import Room from "../../src/Room";
 import User from "../../src/User";
 import { ChatEventType } from "../../src/WebsocketEvent";
 import updateRoomBody from "../fixtures/update_room_body.json";
+import { createDeferred } from "../helpers/deferred";
 import { createMockFetch } from "../helpers/mockFetch";
 import { FakeWebSocket } from "../helpers/mockWebSocket";
 
@@ -198,11 +199,12 @@ describe("Room", () => {
             const client = createClient();
             const fakeWs = new FakeWebSocket();
             const room = new Room(client, 5);
+            const deferred = createDeferred<void>();
 
             const watchSpy = jest
                 .spyOn(client, "watch")
                 .mockImplementation(async () => {
-                    await new Promise((r) => setTimeout(r, 10));
+                    await deferred.promise;
                     fakeWs.simulateOpen();
                     room.attachSocket(
                         fakeWs as unknown as WebSocket,
@@ -211,13 +213,32 @@ describe("Room", () => {
                     return fakeWs as unknown as WebSocket;
                 });
 
-            const [r1, r2] = await Promise.all([room.watch(), room.watch()]);
+            const pending = Promise.all([room.watch(), room.watch()]);
+            deferred.resolve();
+            const [r1, r2] = await pending;
 
             expect(r1).toBe(room);
             expect(r2).toBe(room);
             expect(watchSpy).toHaveBeenCalledTimes(1);
 
             room.disconnectSocket();
+        });
+
+        test("leave() clears active block timers so no timers outlive a left room", async () => {
+            jest.useFakeTimers();
+
+            const client = createClient();
+            jest.spyOn(client, "leaveRoom").mockResolvedValue(true);
+
+            const room = new Room(client, 5);
+            room.block(10, 60);
+            expect(room.isBlocked(10)).toBe(true);
+            expect(jest.getTimerCount()).toBe(1);
+
+            await room.leave();
+
+            expect(room.isBlocked(10)).toBe(false);
+            expect(jest.getTimerCount()).toBe(0);
         });
     });
 

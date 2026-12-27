@@ -143,3 +143,20 @@ export const createMockFetch = (initialRoutes: MockRoute[] = []) => {
         },
     };
 };
+
+export const FAVORITE_HTML_VALID = `
+    <span class="topbar-menu-links">
+        <a href="/users/10162108/spotdetector" title="SpotDetector">SpotDetector</a>
+    </span>
+    <input name="fkey" value="valid-chat-fkey" />
+`;
+
+export const favoriteRoute = (
+    host = "stackoverflow.com",
+    body = FAVORITE_HTML_VALID
+): MockRoute => ({
+    match: `https://chat.${host}/chats/join/favorite`,
+    method: "GET",
+    handler: () => ({ status: 200, body }),
+});
+

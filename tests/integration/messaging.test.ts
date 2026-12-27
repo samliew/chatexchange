@@ -1,31 +1,21 @@
+jest.mock("ws", () =>
+    jest.requireActual("../helpers/mockWebSocket").createWsMockModule()
+);
+
+import WebSocket from "ws";
 import { DeleteMessageStatus } from "../../src/Browser";
 import Client from "../../src/Client";
 import WebsocketEvent, { ChatEventType } from "../../src/WebsocketEvent";
 import event1 from "../fixtures/events/1.json";
 import event18 from "../fixtures/events/18.json";
 import { createMockFetch, readHtmlFixture } from "../helpers/mockFetch";
-import { FakeWebSocket } from "../helpers/mockWebSocket";
+import type { MockedWsModule } from "../helpers/mockWebSocket";
 
-const sockets: FakeWebSocket[] = [];
-
-jest.mock("ws", () => {
-    const MockWS = jest.fn((url: unknown, opts: unknown) => {
-        const sock = new FakeWebSocket(url, opts, true);
-        sockets.push(sock);
-        return sock;
-    });
-    return Object.assign(MockWS, {
-        CONNECTING: 0,
-        OPEN: 1,
-        CLOSING: 2,
-        CLOSED: 3,
-        default: MockWS,
-    });
-});
+const wsMock = (WebSocket as unknown as MockedWsModule).__controller;
 
 describe("End-to-end mocked room messaging & WebSocket lifecycle", () => {
     beforeEach(() => {
-        sockets.length = 0;
+        wsMock.reset();
     });
 
     test("joins room, watches events, replies to mention, deletes reply, and leaves cleanly", async () => {
@@ -79,12 +69,12 @@ describe("End-to-end mocked room messaging & WebSocket lifecycle", () => {
         await expect(room.join()).resolves.toBe(true);
         await room.watch();
 
-        expect(sockets).toHaveLength(1);
+        expect(wsMock.sockets).toHaveLength(1);
 
         const received: WebsocketEvent[] = [];
         room.on("message", (evt: WebsocketEvent) => received.push(evt));
 
-        sockets[0].simulateMessage({
+        wsMock.sockets[0].simulateMessage({
             r167908: {
                 t: 1540642999,
                 e: [event1, event18],

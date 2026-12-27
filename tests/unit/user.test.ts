@@ -1,6 +1,7 @@
 import type { IProfileData } from "../../src/Browser";
 import Client from "../../src/Client";
 import User from "../../src/User";
+import { createDeferred } from "../helpers/deferred";
 
 const SAMPLE_PROFILE: IProfileData = {
     id: 4,
@@ -52,23 +53,22 @@ describe("User", () => {
 
     test("deduplicates concurrent property accesses into a single scrapeProfile call", async () => {
         const client = new Client("stackoverflow.com");
+        const deferred = createDeferred<IProfileData>();
         const getProfileSpy = jest
             .spyOn(client, "getProfile")
-            .mockImplementation(
-                () =>
-                    new Promise((resolve) =>
-                        setTimeout(() => resolve(SAMPLE_PROFILE), 10)
-                    )
-            );
+            .mockReturnValue(deferred.promise);
 
         const user = new User(client, 4);
 
-        const [name, about, rep, parent] = await Promise.all([
+        const pending = Promise.all([
             user.name,
             user.about,
             user.reputation,
             user.parent,
         ]);
+
+        deferred.resolve(SAMPLE_PROFILE);
+        const [name, about, rep, parent] = await pending;
 
         expect(name).toBe("FrankerZ");
         expect(about).toBe("Just a test user");

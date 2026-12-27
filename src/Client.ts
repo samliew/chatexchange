@@ -251,7 +251,7 @@ export class Client {
     }
 
     /**
-     * Attempts to log out from the Stack Exchange network and closes active room sockets.
+     * Attempts to log out from the Stack Exchange network and closes active room sockets on success.
      */
     public async logout(): Promise<boolean> {
         const browser = this.#browser;
@@ -260,13 +260,13 @@ export class Client {
             return true;
         }
 
-        for (const room of this.#rooms.values()) {
-            room.leaving = true;
-            room.disconnectSocket();
-        }
-
         const status = await browser.logout();
         if (status) {
+            for (const room of this.#rooms.values()) {
+                room.leaving = true;
+                room.disconnectSocket();
+                room.clearBlocks();
+            }
             this.#rooms.clear();
             this.#joinedRooms.clear();
             this.#users.clear();
@@ -311,13 +311,16 @@ export class Client {
     public async leaveRoom(room: number | Room): Promise<boolean> {
         const roomId = typeof room === "number" ? room : room.id;
         const trackedRoom = this.#rooms.get(roomId);
+        const roomInstance =
+            trackedRoom ?? (typeof room !== "number" ? room : undefined);
 
-        if (trackedRoom) {
-            trackedRoom.leaving = true;
-            trackedRoom.disconnectSocket();
+        if (roomInstance) {
+            roomInstance.leaving = true;
+            roomInstance.disconnectSocket();
+            roomInstance.clearBlocks();
         }
 
-        const status = await this.#browser.leaveRoom(trackedRoom ?? roomId);
+        const status = await this.#browser.leaveRoom(roomInstance ?? roomId);
         if (status) {
             this.#rooms.delete(roomId);
             this.#joinedRooms.delete(roomId);
@@ -332,6 +335,7 @@ export class Client {
         for (const room of this.#rooms.values()) {
             room.leaving = true;
             room.disconnectSocket();
+            room.clearBlocks();
         }
 
         const status = await this.#browser.leaveAllRooms();
@@ -409,6 +413,10 @@ export class Client {
      */
     public async watch(room: number | Room): Promise<WebSocket> {
         const watched = typeof room === "number" ? this.getRoom(room) : room;
+        // Tear down any previously attached socket to prevent leaks/duplicate events
+        if (watched.isWatching) {
+            watched.disconnectSocket();
+        }
         watched.leaving = false;
 
         return this.#connectRoomSocket(watched, 0);
@@ -419,6 +427,13 @@ export class Client {
         reconnectAttempt: number
     ): Promise<WebSocket> {
         const ws = await this.#browser.watchRoom(watched);
+
+        // Guard against race: room.leave() was called while watchRoom() was in flight
+        if (watched.leaving) {
+            ws.on("error", () => {});
+            ws.close();
+            return ws;
+        }
 
         let heartbeatInterval: NodeJS.Timeout | undefined;
         let heartbeatTimeout: NodeJS.Timeout | undefined;
@@ -455,7 +470,9 @@ export class Client {
             ws.removeListener("message", onMessage);
             ws.removeListener("error", onError);
             ws.removeListener("pong", onPong);
-            // Keep close listener only long enough to emit "close" if leaving
+            // Closing a CONNECTING or resetting socket in ws can emit "error" on nextTick;
+            // keep a no-op error listener attached until close completes.
+            ws.on("error", () => {});
             if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
                 ws.close();
             }

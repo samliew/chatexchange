@@ -27,6 +27,11 @@ describe("Authentication integration", () => {
                 }),
             },
             {
+                match: "https://stackoverflow.com/",
+                method: "GET",
+                handler: () => ({ status: 200, body: "<html>home</html>" }),
+            },
+            {
                 match: "https://chat.stackoverflow.com/chats/join/favorite",
                 method: "GET",
                 handler: async () => ({

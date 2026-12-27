@@ -1,3 +1,5 @@
+import InvalidArgumentError from "./Exceptions/InvalidArgumentError";
+
 export interface ClientOptions {
     /** HTTP request timeout in milliseconds (default: 30_000) */
     requestTimeoutMs?: number;
@@ -50,10 +52,71 @@ export const DEFAULT_CLIENT_OPTIONS: Omit<ResolvedClientOptions, "fetch"> = {
     maxThrottleRetries: 3,
 };
 
+const assertNonNegativeNumber = (value: number, name: string): void => {
+    if (typeof value !== "number" || Number.isNaN(value) || value < 0) {
+        throw new InvalidArgumentError(
+            `Client option "${name}" must be a non-negative number.`
+        );
+    }
+};
+
 export const resolveClientOptions = (
     options: ClientOptions = {}
-): ResolvedClientOptions => ({
-    ...DEFAULT_CLIENT_OPTIONS,
-    ...options,
-    fetch: options.fetch ?? globalThis.fetch,
-});
+): ResolvedClientOptions => {
+    const resolved: ResolvedClientOptions = {
+        ...DEFAULT_CLIENT_OPTIONS,
+        ...options,
+        fetch: options.fetch ?? globalThis.fetch,
+    };
+
+    if (typeof resolved.userAgent !== "string" || !resolved.userAgent.trim()) {
+        throw new InvalidArgumentError(
+            'Client option "userAgent" must be a non-empty string.'
+        );
+    }
+
+    assertNonNegativeNumber(resolved.requestTimeoutMs, "requestTimeoutMs");
+    assertNonNegativeNumber(resolved.wsConnectTimeoutMs, "wsConnectTimeoutMs");
+    assertNonNegativeNumber(
+        resolved.wsHeartbeatIntervalMs,
+        "wsHeartbeatIntervalMs"
+    );
+    assertNonNegativeNumber(
+        resolved.wsHeartbeatTimeoutMs,
+        "wsHeartbeatTimeoutMs"
+    );
+    assertNonNegativeNumber(
+        resolved.wsReconnectBaseDelayMs,
+        "wsReconnectBaseDelayMs"
+    );
+    assertNonNegativeNumber(
+        resolved.wsReconnectMaxDelayMs,
+        "wsReconnectMaxDelayMs"
+    );
+    assertNonNegativeNumber(resolved.maxCachedUsers, "maxCachedUsers");
+    assertNonNegativeNumber(resolved.maxThrottleRetries, "maxThrottleRetries");
+
+    if (!Number.isInteger(resolved.maxThrottleRetries)) {
+        throw new InvalidArgumentError(
+            'Client option "maxThrottleRetries" must be a non-negative integer.'
+        );
+    }
+
+    if (resolved.wsReconnectMaxDelayMs < resolved.wsReconnectBaseDelayMs) {
+        throw new InvalidArgumentError(
+            'Client option "wsReconnectMaxDelayMs" must be >= "wsReconnectBaseDelayMs".'
+        );
+    }
+
+    if (
+        resolved.wsHeartbeatIntervalMs > 0 &&
+        Number.isFinite(resolved.wsHeartbeatIntervalMs) &&
+        resolved.wsHeartbeatTimeoutMs >= resolved.wsHeartbeatIntervalMs
+    ) {
+        throw new InvalidArgumentError(
+            'Client option "wsHeartbeatTimeoutMs" must be less than "wsHeartbeatIntervalMs".'
+        );
+    }
+
+    return resolved;
+};

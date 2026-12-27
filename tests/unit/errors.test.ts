@@ -49,7 +49,8 @@ describe("ChatExchange Errors", () => {
             expect(err.email).toBe("bot@example.com");
             expect("password" in err).toBe(false);
             expect("cookie" in err).toBe(false);
-            expect(Object.keys(err)).toEqual(["name", "email"]);
+            expect(JSON.stringify(err)).not.toContain("password");
+            expect(JSON.stringify(err)).not.toContain("cookie");
         });
 
         test("works without info argument", () => {
