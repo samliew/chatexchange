@@ -18,6 +18,8 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Check invariants
+        run: npm run check:invariants
       - name: Lint
         run: npm run lint
       - name: Type-check

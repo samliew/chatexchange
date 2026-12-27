@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build outputs, generated docs & caches
+dist/
+docs/
+coverage/
+.cache/
+
+# Lockfiles & generated maps
+package-lock.json
+*.map
+
+# Media, binaries & logs
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.svg
+*.pdf
+*.zip
+*.log
+
+# Archived & completed specs (read explicitly only when needed)
+spec/done/
+spec/archive/

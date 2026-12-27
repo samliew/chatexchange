@@ -1,0 +1,6 @@
+# Exclude generated outputs, archived specs, and large HTML fixtures from default ripgrep searches
+spec/done/
+spec/archive/
+dist/
+docs/
+coverage/

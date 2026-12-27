@@ -17,13 +17,22 @@ export default tseslint.config(
                     varsIgnorePattern: "^_",
                 },
             ],
-            "no-console": "warn",
+            "no-console": "error",
         },
     },
     {
         files: ["tests/**/*.ts"],
         rules: {
             "no-console": "off",
+        },
+    },
+    {
+        files: ["**/*.mjs"],
+        languageOptions: {
+            globals: {
+                console: "readonly",
+                process: "readonly",
+            },
         },
     }
 );
