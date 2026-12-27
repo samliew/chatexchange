@@ -80,3 +80,6 @@ dist/
 
 # Debug folder
 debug/
+
+# Generated docs
+docs/

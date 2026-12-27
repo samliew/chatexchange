@@ -26,3 +26,7 @@ jobs:
         run: npm run test:ci
       - name: Build
         run: npm run build
+      - name: Generate docs
+        run: npm run docs
+      - name: Verify package tarball
+        run: npm pack --dry-run
